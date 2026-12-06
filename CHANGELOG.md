@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- Read-only Wise support for currency accounts with an IBAN or a local account number, including accounts that share an IBAN across currencies.
+
 ## [0.6] - 2026-11-10
 
 ### Fixed

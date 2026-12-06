@@ -10,6 +10,7 @@ local base64 = require("routex-client.util.base64")
 local Connection = require("yaxi.connections")
 local Session = require("yaxi.session")
 local accountMapping = require("yaxi.mapping.account")
+local accountReference = require("yaxi.account_reference")
 local enum = require("yaxi.enum")
 local storage = require("yaxi.storage")
 local util = require("yaxi.util")
@@ -25,6 +26,7 @@ local LAST_REFRESH_MAX_AGE_DAYS = 89
 local VOP_WARNING = "This bank does not support Verification of Payee (VoP). "
   .. "Please verify the recipient's name and IBAN yourself before authorizing the transfer.\n\n"
   .. "This warning can be disabled via the suppressVopWarning configuration option."
+local PAYMENTS_DISABLED = "Payments are disabled for this bank connection."
 local demoConnection = require("yaxi.connections.demo")
 local errors = require("yaxi.errors")
 local interrupt = require("yaxi.interrupt")
@@ -81,8 +83,10 @@ local function register()
     for name, conn in pairs(Connection.registry) do
       if name ~= demoConnection.service or isDemoKey then
         serviceNames[#serviceNames + 1] = name
-        for _, pt in ipairs(conn.paymentTypes) do
-          paymentTypeSet[pt] = true
+        if conn:allowsPayments() then
+          for _, pt in ipairs(conn.paymentTypes) do
+            paymentTypeSet[pt] = true
+          end
         end
       end
     end
@@ -157,24 +161,27 @@ local function protected(fn, ...)
   return errors.protected(session, fn, ...)
 end
 
----Persist the current time as last-refresh timestamp for the given IBAN.
----@param iban string
-local function recordLastRefresh(iban)
-  local byIban = storage.getLastRefresh()
-  byIban[iban] = os.time()
-  storage.setLastRefresh(byIban)
+---Persist the current time for the account we actually refreshed.
+---@param accountKey string
+local function recordLastRefresh(accountKey)
+  local byKey = storage.getLastRefresh()
+  byKey[accountKey] = os.time()
+  storage.setLastRefresh(byKey)
 end
 
 ---Clamp `since` to prevent overly broad date ranges on recurring refreshes.
 ---@param sess YAXI.MoneyMoney.Session
----@param iban string
+---@param accountKey string
 ---@param since MM.Timestamp?
 ---@return MM.Timestamp?
-local function clampSince(sess, iban, since)
+local function clampSince(sess, accountKey, since)
+  if sess.accountCatalog and (not since or since == 0) then
+    return os.time() - LAST_REFRESH_MAX_AGE_DAYS * 86400
+  end
   if sess.sessionType ~= "refresh" or not since then
     return since
   end
-  local lastRefresh = storage.getLastRefresh()[iban] ---@type integer?
+  local lastRefresh = storage.getLastRefresh()[accountKey] ---@type integer?
   if not lastRefresh then
     return since
   end
@@ -184,8 +191,7 @@ local function clampSince(sess, iban, since)
   end
   local clamped = os.time() - LAST_REFRESH_MAX_AGE_DAYS * 86400
   log:info(
-    "Account %s: clamping since from %s to %s (last refresh %s, max age %d days)",
-    iban,
+    "Clamping account history from %s to %s (last refresh %s, max age %d days)",
     os.date("%Y-%m-%d", since),
     os.date("%Y-%m-%d", clamped),
     os.date("%Y-%m-%d", lastRefresh),
@@ -197,22 +203,18 @@ end
 
 ---Fetch balances for all accounts if not already cached. Returns a challenge on interrupt.
 ---@param sess YAXI.MoneyMoney.Session
----@param iban string
----@param currency string?
+---@param accountKey string
+---@param reference YAXI.RoutexClient.AccountReference
 ---@param accountName string?
 ---@return MM.SessionChallenge?
-local function fetchBalances(sess, iban, currency, accountName)
+local function fetchBalances(sess, accountKey, reference, accountName)
   -- `false` marks an account the bank did not deliver; do not re-fetch it
-  if sess.balancesCache and sess.balancesCache[iban] ~= nil then
+  if sess.balancesCache and sess.balancesCache[accountKey] ~= nil then
     return nil
   end
-  MM.printStatus(string.format("Fetching balances for %s…", accountName or iban))
-  local accountRefs = storage.getAccounts() or {
-    {
-      iban = iban,
-      currency = currency,
-    },
-  }
+  local label = (sess.accountCatalog and reference.currency) or accountName or reference.currency or "account"
+  MM.printStatus(string.format("Fetching balances for %s…", label))
+  local accountRefs = sess.accountCatalog and sess.accountCatalog.references or storage.getAccounts() or { reference }
   local obResponse = service.callBalances(sess, accountRefs)
   if obResponse then
     local challenge = interrupt.mapToChallenge(sess, obResponse)
@@ -227,17 +229,21 @@ end
 
 ---Fetch transactions for a single account if not already cached. Returns a challenge on interrupt.
 ---@param sess YAXI.MoneyMoney.Session
----@param iban string
----@param currency string?
+---@param accountKey string
+---@param reference YAXI.RoutexClient.AccountReference
 ---@param since integer
 ---@param accountName string?
 ---@return MM.SessionChallenge?
-local function fetchTransactions(sess, iban, currency, since, accountName)
-  if sess.transactionsCache and sess.transactionsCache[iban] then
-    return nil
+local function fetchTransactions(sess, accountKey, reference, since, accountName)
+  if sess.transactionsCache and sess.transactionsCache[accountKey] then
+    local cachedSince = sess.transactionSince and sess.transactionSince[accountKey]
+    if not sess.accountCatalog or (cachedSince and cachedSince <= since) then
+      return nil
+    end
   end
-  MM.printStatus(string.format("Fetching transactions for %s…", accountName or iban))
-  local obResponse = service.callTransactions(sess, iban, currency, since)
+  local label = (sess.accountCatalog and reference.currency) or accountName or reference.currency or "account"
+  MM.printStatus(string.format("Fetching transactions for %s…", label))
+  local obResponse = service.callTransactions(sess, reference, since)
   if obResponse then
     local challenge = interrupt.mapToChallenge(sess, obResponse)
     if challenge then
@@ -245,19 +251,44 @@ local function fetchTransactions(sess, iban, currency, since, accountName)
       return challenge
     end
   end
-  result.cacheTransactions(sess, iban, sess:resultData())
+  result.cacheTransactions(sess, accountKey, sess:resultData(), sess.accountCatalog and reference.currency)
+  if sess.accountCatalog then
+    sess.transactionSince = sess.transactionSince or {}
+    sess.transactionSince[accountKey] = since
+  end
   return nil
 end
 
 ---Build the final refresh response and record the last-refresh timestamp.
 ---@param sess YAXI.MoneyMoney.Session
----@param iban string
+---@param accountKey string
 ---@param paymentTypes MM.PaymentTypeConst[]? Per-account payment types reported in the response
 ---@return MM.RefreshAccountResponse
-local function finishRefresh(sess, iban, paymentTypes)
-  local response = result.buildRefreshResponse(sess, iban, paymentTypes)
-  recordLastRefresh(iban)
+local function finishRefresh(sess, accountKey, paymentTypes)
+  local response = result.buildRefreshResponse(sess, accountKey, paymentTypes)
+  recordLastRefresh(accountKey)
   return response
+end
+
+---Process the Accounts response from either YAXI client.
+---@param sess YAXI.MoneyMoney.Session
+---@param response YAXI.RoutexClient.OBResponse?
+---@return MM.SessionChallenge?
+local function finishAccounts(sess, response)
+  if response then
+    local challenge = interrupt.mapToChallenge(sess, response)
+    if challenge then
+      return challenge
+    end
+  end
+  if sess.connection.currencyAwareAccounts then
+    local accounts = sess:resultData()
+    assert(type(accounts) == "table", "YAXI did not return an account list.")
+    local catalog = accountReference.catalog(accounts, storage.getPreferredAccountReferences())
+    sess.accountCatalog = catalog
+    storage.rememberAccountReferences(catalog)
+  end
+  return nil
 end
 
 --endregion Helpers
@@ -271,7 +302,7 @@ function YAXI.SupportsBank(protocol, bankCode, _fetchStatements, _fetchScheduled
     return false
   end
   local conn = Connection.registry[bankCode]
-  if not conn then
+  if not conn or (isPaymentSession and not conn:allowsPayments()) then
     return false
   end
   ---@type MM.SupportsBankResponse
@@ -282,6 +313,11 @@ function YAXI.SupportsBank(protocol, bankCode, _fetchStatements, _fetchScheduled
 end
 
 function YAXI.InitializeSession2(protocol, bankCode, step, credentials, interactive, tanMethods, sessionType)
+  local conn = Connection.registry[bankCode]
+  if conn and sessionType == "payment" and not conn:allowsPayments() then
+    session = nil
+    return PAYMENTS_DISABLED
+  end
   logCall(
     "InitializeSession2",
     "protocol",
@@ -304,31 +340,25 @@ function YAXI.InitializeSession2(protocol, bankCode, step, credentials, interact
   end
 
   return protected(function()
-    if sessionType == "new account" and step == 1 then
-      local conn = Connection.registry[bankCode] or error("Unsupported bank: " .. bankCode)
-      local sess = Session:new(conn, YAXI_API_KEY_ID, YAXI_API_KEY_SECRET, manifest.version)
+    if step == 1 then
+      local bank = conn or error("Unsupported bank: " .. bankCode)
+      local sess = Session:new(bank, YAXI_API_KEY_ID, YAXI_API_KEY_SECRET, manifest.version)
       session = sess
       sess.sessionType = sessionType
       sess.interactive = interactive
       sess:setCredentials(credentials --[[@as MM.LoginCredentials]])
-      MM.printStatus("Fetching accounts…")
-      local obResponse = service.callAccounts(sess)
-      return interrupt.mapToChallenge(sess, obResponse)
-    elseif sessionType == "new account" then
+      if sessionType == "new account" or (bank.currencyAwareAccounts and sessionType == "refresh") then
+        MM.printStatus("Fetching accounts…")
+        return finishAccounts(sess, service.callAccounts(sess))
+      end
+    elseif sessionType == "new account" or (conn and conn.currencyAwareAccounts and sessionType == "refresh") then
       assert(session, "No active session")
+      if session.connection.currencyAwareAccounts then
+        assert(session.connection == conn, "No active session for this connection")
+      end
       local obResponse = service.respondToInterrupt(session, credentials --[[@as MM.TanCredentials|MM.TanMethod[] ]])
-      return interrupt.mapToChallenge(session, obResponse)
-    elseif step == 1 then
-      -- `"refresh"` or `"payment"`: create session, defer service calls
-      local conn = Connection.registry[bankCode] or error("Unsupported bank: " .. bankCode)
-      local sess = Session:new(conn, YAXI_API_KEY_ID, YAXI_API_KEY_SECRET, manifest.version)
-      session = sess
-      sess.sessionType = sessionType
-      sess.interactive = interactive
-      sess:setCredentials(credentials --[[@as MM.LoginCredentials]])
-      return nil
+      return finishAccounts(session, obResponse)
     end
-    -- step 2+ shouldn't happen for refresh/payment init
     return nil
   end)
 end
@@ -336,6 +366,25 @@ end
 function YAXI.ListAccounts(knownAccounts)
   logCall("ListAccounts", "knownAccounts", knownAccounts)
   return protected(function()
+    if session and session.accountCatalog then
+      local catalog = session.accountCatalog
+      local accounts = {}
+      if catalog.ambiguous > 0 then
+        MM.printStatus(
+          "Some accounts could not be listed because YAXI provided no unique identifier for their currency."
+        )
+      end
+      if catalog.terminated > 0 then
+        MM.printStatus("Accounts explicitly marked terminated by YAXI were excluded.")
+      end
+      for _, entry in ipairs(catalog.accounts) do
+        accounts[#accounts + 1] = accountMapping.mapReferencedAccount(entry, session.connection)
+      end
+      if #accounts == 0 then
+        return "YAXI did not provide any open accounts with an unambiguous identifier and currency."
+      end
+      return accounts
+    end
     if not session or not session.result then
       return "The session initialization did not produce a valid list of accounts"
     end
@@ -390,15 +439,26 @@ function YAXI.RefreshAccount(account, since, isKnownTransactionId, step, credent
   )
   return protected(function()
     assert(session, "No active session")
-    local iban = assert(account.iban, "Account has no IBAN")
-    since = clampSince(session, iban, since)
-
-    local paymentTypes = accountMapping.derivePaymentTypes(storage.getAccountsData()[iban], session.connection)
+    local accountKey, reference, accountData
+    if session.connection.currencyAwareAccounts then
+      local catalog = assert(session.accountCatalog, "A current YAXI account list is required.")
+      local entry, reason = accountReference.lookupMoneyMoney(catalog, account)
+      if not entry then
+        return reason
+      end
+      accountKey, reference, accountData = entry.key, entry.reference, entry.source
+    else
+      accountKey = assert(account.iban, "Account has no IBAN")
+      reference = { iban = accountKey, currency = account.currency }
+      accountData = storage.getAccountsData()[accountKey]
+    end
+    since = clampSince(session, accountKey, since)
+    local paymentTypes = accountMapping.derivePaymentTypes(accountData, session.connection)
 
     if step == 1 or not step then
-      local challenge = fetchBalances(session, iban, account.currency, account.name)
-        or fetchTransactions(session, iban, account.currency, since or 0, account.name)
-      return challenge or finishRefresh(session, iban, paymentTypes)
+      local challenge = fetchBalances(session, accountKey, reference, account.name)
+        or fetchTransactions(session, accountKey, reference, since or 0, account.name)
+      return challenge or finishRefresh(session, accountKey, paymentTypes)
     end
 
     -- step > 1: respond to interrupt
@@ -412,13 +472,13 @@ function YAXI.RefreshAccount(account, since, isKnownTransactionId, step, credent
     if session.phase == Phase.Balances then
       result.cacheBalances(session, session:resultData())
     elseif session.phase == Phase.Transactions then
-      result.cacheTransactions(session, iban, session:resultData())
+      result.cacheTransactions(session, accountKey, session:resultData(), session.accountCatalog and reference.currency)
     end
 
     -- Continue with remaining phases
-    challenge = fetchBalances(session, iban, account.currency, account.name)
-      or fetchTransactions(session, iban, account.currency, since or 0, account.name)
-    return challenge or finishRefresh(session, iban, paymentTypes)
+    challenge = fetchBalances(session, accountKey, reference, account.name)
+      or fetchTransactions(session, accountKey, reference, since or 0, account.name)
+    return challenge or finishRefresh(session, accountKey, paymentTypes)
   end)
 end
 
@@ -426,12 +486,12 @@ function YAXI.FetchScheduledPayments(account)
   logCall("FetchScheduledPayments", "account", account)
   return protected(function()
     assert(session, "No active session")
-    local iban = assert(account.iban, "Account has no IBAN")
 
     -- Returning `nil` keeps the scheduled payments MoneyMoney already knows
     if not session.connection.standingOrders or not session.credentials.connectionData then
       return nil
     end
+    local iban = assert(account.iban, "Account has no IBAN")
 
     local obResponse = service.callStandingOrders(session, iban, account.currency)
     if not obResponse then
@@ -447,7 +507,7 @@ function YAXI.GetTanMethods(account)
   return protected(function()
     for _, conn in pairs(Connection.registry) do
       local bankInfo = BankInfo(account.bankCode or "")
-      if bankInfo and bankInfo.bic == conn.bic or conn.bic == account.bic then
+      if conn:allowsPayments() and (bankInfo and bankInfo.bic == conn.bic or conn.bic == account.bic) then
         return conn:getEffectiveTanMethods()
       end
     end
@@ -457,6 +517,9 @@ function YAXI.GetTanMethods(account)
 end
 
 function YAXI.SubmitPayment(step, account, payment, tanMethod, credentials)
+  if session and not session.connection:allowsPayments() then
+    return PAYMENTS_DISABLED
+  end
   logCall(
     "SubmitPayment",
     "step",
@@ -514,6 +577,10 @@ function YAXI.SubmitPayment(step, account, payment, tanMethod, credentials)
 end
 
 function YAXI.MapAccount(account)
+  -- Keep the original persistent MoneyMoney fields when updating an existing account.
+  if session and session.connection.currencyAwareAccounts then
+    return account
+  end
   logCall("MapAccount", "account", account)
   return protected(function()
     if not session then

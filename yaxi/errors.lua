@@ -14,6 +14,7 @@ local AccessExceededError = rc.AccessExceededError
 local TicketError = rc.TicketError
 local TicketErrorCode = rc.TicketErrorCode
 
+local Service = require("yaxi.enum").Service
 local storage = require("yaxi.storage")
 local traces = require("yaxi.traces")
 
@@ -41,6 +42,17 @@ function M.errorHandler(session, err)
   local userMessage = (yaxiErr --[[@as table]])["userMessage"]
 
   if yaxiErr:isInstanceOf(InterruptError) then
+    if
+      session
+      and session.connection.currencyAwareAccounts
+      and (session.activeService == Service.Balances or session.activeService == Service.Transactions)
+    then
+      -- Accounts can remain accessible when a balance or transaction consent must be renewed.
+      -- Clear the local consent so the next manual refresh can authorize once in Accounts.
+      session.credentials.connectionData = nil
+      storage.setConnectionData(session.connection.id, nil)
+      return "YAXI requires renewed authorization for this data. Start a manual refresh to authorize the bank access."
+    end
     -- Expected control flow, not a failure: a non-interactive refresh hit an
     -- SCA requirement. Keep `connectionData` and skip the trace; the next
     -- interactive session falls back to the interactive client automatically.
@@ -89,6 +101,9 @@ function M.errorHandler(session, err)
     if session then
       log:debug("Clearing connectionData for %s due to %s", session.connection.service, yaxiErr.name)
       storage.setConnectionData(session.connection.id, nil)
+      if session.connection.currencyAwareAccounts then
+        session.credentials.connectionData = nil
+      end
     end
     return withTrace(userMessage or yaxiErr.message or "Authorization expired. Please try again.")
   end

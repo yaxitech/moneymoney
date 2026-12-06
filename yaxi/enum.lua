@@ -35,6 +35,7 @@ M.VopMode = {
 M.StorageKey = {
   Accounts = "yaxi-accounts",
   AccountsData = "yaxi-accounts-data",
+  PreferredAccountReferences = "yaxi-preferred-account-references",
   TanMethods = "yaxi-tan-methods",
   Usage = "yaxi-usage",
   LastRefresh = "yaxi-last-refresh",

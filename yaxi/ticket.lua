@@ -98,9 +98,7 @@ end
 ---@field from string Start date in `YYYY-MM-DD` format
 ---@field to string? End date in `YYYY-MM-DD` format
 
----@class YAXI.MoneyMoney.Ticket.Payload.Transactions.Account
----@field iban string IBAN
----@field currency string? ISO 4217 Alpha 3 currency code; should always be provided if known (needed to identify sub-accounts)
+---@alias YAXI.MoneyMoney.Ticket.Payload.Transactions.Account YAXI.RoutexClient.AccountReference
 
 ---Issue a ticket for the `Transactions` service.
 ---@param ticketId string UUIDv4 string representation
@@ -108,6 +106,11 @@ end
 ---@param exp integer? Expiration as POSIX timestamp (default: now + 5 min)
 ---@return string Signed YAXI ticket JWT
 function Generator:transactions(ticketId, data, exp)
+  local account = data.account
+  assert(
+    account.iban or (account.number and account.currency),
+    "Transactions require an IBAN or an account number and currency"
+  )
   return self:issue(ticketId, "Transactions", data, exp)
 end
 
@@ -116,7 +119,7 @@ end
 --#region Issue StandingOrders ticket
 
 ---@class YAXI.MoneyMoney.Ticket.Payload.StandingOrders
----@field account YAXI.MoneyMoney.Ticket.Payload.Transactions.Account Account to gather standing orders for
+---@field account { iban: string, currency: string? } Account to gather standing orders for
 
 ---Issue a ticket for the `StandingOrders` service.
 ---@param ticketId string UUIDv4 string representation

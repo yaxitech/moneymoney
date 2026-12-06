@@ -53,7 +53,7 @@ local function stubAndCapture()
   local origBuildRefresh = resultMod.buildRefreshResponse
 
   local captured
-  service.callTransactions = function(_sess, _iban, _currency, _since)
+  service.callTransactions = function(_sess, _reference, _since)
     ---@diagnostic disable-next-line: missing-fields
     local mockResult = { jwt = "mock" } --[[@as YAXI.RoutexClient.Result]]
     _sess.result = mockResult

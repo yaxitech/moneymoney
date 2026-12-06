@@ -50,8 +50,10 @@ local YAXI_API_URL = "https://api.yaxi.tech"
 ---@field activeService YAXI.RoutexClient.Service? Current service name
 ---@field activeClient YAXI.RoutexClient.Core? Client that issued the current service call (used to fetch its trace on error)
 ---@field phase YAXI.MoneyMoney.Session.Phase? Multi-phase tracking for `RefreshAccount`
----@field balancesCache YAXI.MoneyMoney.Session.BalancesCache? Decoded balances keyed by IBAN
----@field transactionsCache YAXI.MoneyMoney.Session.TransactionsCache? Decoded transactions keyed by IBAN
+---@field accountCatalog YAXI.MoneyMoney.AccountCatalog? Current consented account list for currency-aware connections.
+---@field balancesCache YAXI.MoneyMoney.Session.BalancesCache? Decoded balances keyed by account identity
+---@field transactionsCache YAXI.MoneyMoney.Session.TransactionsCache? Decoded transactions keyed by account identity
+---@field transactionSince table<string, integer>? Start dates of cached currency-account transaction ranges.
 ---@field sessionType MM.SessionType? MoneyMoney session type (e.g. `"refresh"`, `"new account"`)
 ---@field pendingVopWarning boolean? Set while a synthetic VoP warning is awaiting user confirmation in `SubmitPayment`
 local Session = {}
@@ -147,11 +149,12 @@ function Session:resultData()
 end
 
 ---Whether the non-interactive `RoutexRefreshClient` should serve this session's read
----calls: a non-interactive session carrying `connectionData` from a prior interactive
----flow. Interactive sessions always use the interactive `RoutexClient`.
+---calls: currency-aware connections reuse the consent established in Accounts.
+---Other connections use the refresh client only during non-interactive sessions.
 ---@return boolean
 function Session:canRefresh()
-  return self.credentials.connectionData ~= nil and not self.interactive
+  local data = self.credentials.connectionData
+  return data ~= nil and data ~= "" and (self.connection.currencyAwareAccounts == true or not self.interactive)
 end
 
 ---Companion to `storeResponse` for `RoutexRefreshClient` responses, which

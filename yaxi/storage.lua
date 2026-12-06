@@ -28,6 +28,21 @@ function M.setAccountsData(byIban)
   LocalStorage[StorageKey.AccountsData] = byIban
 end
 
+---References previously chosen for this bank access. Keep aliases stable across consent renewal.
+---@return table<string, true>
+function M.getPreferredAccountReferences()
+  return LocalStorage[StorageKey.PreferredAccountReferences] or {}
+end
+
+---@param catalog YAXI.MoneyMoney.AccountCatalog
+function M.rememberAccountReferences(catalog)
+  local preferred = M.getPreferredAccountReferences()
+  for _, entry in ipairs(catalog.accounts) do
+    preferred[entry.key] = true
+  end
+  LocalStorage[StorageKey.PreferredAccountReferences] = preferred
+end
+
 ---Discovered TAN method `hbciMethod` codes by connection ID.
 ---@return table<string, string[]>
 function M.getTanMethods()
@@ -50,15 +65,15 @@ function M.setUsage(usage)
   LocalStorage[StorageKey.Usage] = usage
 end
 
----Last refresh timestamps by IBAN.
+---Last refresh timestamps by account key (IBAN for legacy connections).
 ---@return table<string, integer>
 function M.getLastRefresh()
   return LocalStorage[StorageKey.LastRefresh] or {}
 end
 
----@param byIban table<string, integer>
-function M.setLastRefresh(byIban)
-  LocalStorage[StorageKey.LastRefresh] = byIban
+---@param byKey table<string, integer>
+function M.setLastRefresh(byKey)
+  LocalStorage[StorageKey.LastRefresh] = byKey
 end
 
 ---@param connectionId string

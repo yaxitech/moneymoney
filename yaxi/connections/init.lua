@@ -29,6 +29,8 @@ local VopMode = enum.VopMode
 ---@field tanMethods MM.TanMethod[]? Static TAN methods for `GetTanMethods`
 ---@field appToApp string? If set, `Redirect` challenges show a QR code instead of the in-app WebView, allowing the user to scan and open in their banking app
 ---@field vop YAXI.MoneyMoney.VopMode? VoP mode. Default: `VopMode.None`.
+---@field readOnly boolean? Reject payment calls for this connection.
+---@field currencyAwareAccounts boolean? Use currency-qualified IBAN or account number references.
 ---@field standingOrders boolean? Whether to fetch standing orders. Default: `true`.
 ---@field mapChallenge (fun(self: YAXI.MoneyMoney.Connection, challenge: MM.SessionChallenge, obResponse: YAXI.RoutexClient.OBResponse): MM.SessionChallenge)? Override to customize challenge display
 ---@field mapAccount (fun(self: YAXI.MoneyMoney.Connection, yaxiAccount: YAXI.RoutexClient.Result.Account): MM.Account)? Override to customize account mapping
@@ -58,12 +60,19 @@ function Connection:new(config)
   obj.tanMethods = config.tanMethods or {}
   obj.appToApp = config.appToApp
   obj.vop = config.vop or VopMode.None
+  obj.readOnly = config.readOnly
+  obj.currencyAwareAccounts = config.currencyAwareAccounts
   obj.standingOrders = config.standingOrders ~= false
   -- Instance callbacks shadow class methods when provided
   obj.mapChallenge = config.mapChallenge
   obj.mapAccount = config.mapAccount
   obj.mapTransaction = config.mapTransaction
   return obj
+end
+
+---@return boolean
+function Connection:allowsPayments()
+  return not self.readOnly
 end
 
 ---Map YAXI `Selection` dialog options to `MM.TanMethod`s.
@@ -257,6 +266,7 @@ local BANKS = {
   -- require("yaxi.connections.kontist"),
   require("yaxi.connections.postbank"),
   require("yaxi.connections.n26"),
+  (require("yaxi.connections.wise")),
 }
 
 -- Registry population
