@@ -75,7 +75,7 @@ local function stubServiceCalls()
 
   local captured = {} ---@type integer[]
 
-  service.callTransactions = function(_sess, _iban, _currency, since)
+  service.callTransactions = function(_sess, _reference, since)
     table.insert(captured, since)
     -- Simulate a completed Result so the caching path runs
     ---@diagnostic disable-next-line: missing-fields

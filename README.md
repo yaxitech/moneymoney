@@ -22,6 +22,8 @@ The extension currently has built-in support for the following banks:
   </tr>
 </table>
 
+Choose **YAXI Wise** when adding a Wise account. This beta connection offers read-only access to balances and transactions for currency accounts with local account numbers or IBANs, including IBANs shared across currencies.
+
 Contributions adding support for more banks [are welcome](CONTRIBUTING.md).
 
 ## Setup

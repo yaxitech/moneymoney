@@ -5,6 +5,8 @@
 
 local log = (require("routex-client.logging") --[[@as lualogging]]).defaultLogger()
 
+local accountReference = require("yaxi.account_reference")
+
 local M = {}
 
 ---@type table<YAXI.RoutexClient.AccountType, MM.AccountTypeConst>
@@ -28,6 +30,9 @@ local typeMap = {
 ---@param connection YAXI.MoneyMoney.Connection
 ---@return MM.PaymentTypeConst[]?
 function M.derivePaymentTypes(yaxiAccount, connection)
+  if connection.readOnly then
+    return {}
+  end
   if not yaxiAccount then
     return nil
   end
@@ -69,6 +74,20 @@ function M.mapAccount(yaxiAccount, connection)
     account.portfolio = true
   end
 
+  return account
+end
+
+---Map a currency account using a real, bank-provided number or IBAN.
+---@param entry YAXI.MoneyMoney.ReferencedAccount
+---@param connection YAXI.MoneyMoney.Connection
+---@return MM.Account
+function M.mapReferencedAccount(entry, connection)
+  local account = connection:mapAccount(entry.source)
+  local reference = entry.reference
+  account.accountNumber = reference.number or reference.iban
+  account.iban = accountReference.iban(entry.source.iban)
+  account.currency = reference.currency
+  account.subAccount = reference.currency
   return account
 end
 

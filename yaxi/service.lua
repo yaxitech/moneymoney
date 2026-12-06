@@ -11,6 +11,7 @@ local Confirmation = rc.Confirmation
 local Selection = rc.Selection
 local Field = rc.Field
 local InterruptError = rc.InterruptError
+local UnauthorizedError = rc.UnauthorizedError
 
 local enum = require("yaxi.enum")
 local http = require("routex-client.http")
@@ -175,30 +176,60 @@ end
 ---@return YAXI.RoutexClient.OBResponse? obResponse `nil` if the refresh client completed the call (see `Session:resultData`)
 local function tryRefresh(session, refreshFn, interactiveFn)
   if not session:canRefresh() then
+    if session.connection.currencyAwareAccounts then
+      error("YAXI supplied no reusable consent. Authorize the bank access before refreshing.", 0)
+    end
     return interactiveFn()
   end
   session:storeRefreshResponse(refreshFn())
   return nil
 end
 
----Call the `Accounts` service.
+---Call Accounts, renewing a currency-aware connection at most once at session setup.
 ---@param session YAXI.MoneyMoney.Session
----@return YAXI.RoutexClient.OBResponse
+---@return YAXI.RoutexClient.OBResponse?
 function M.callAccounts(session)
+  local currencyAware = session.connection.currencyAwareAccounts
+  local fields = util.values(AccountField)
+  ---@type YAXI.RoutexClient.AccountFilter?
+  local filter
+  if not currencyAware then
+    filter = { notEq = { AccountField.Iban, nil } }
+  end
+
+  if currencyAware and session:canRefresh() then
+    local ticket = session.ticketGenerator:accounts(MM.uuid())
+    prepareCall(session, Service.Accounts, ticket, session.refreshClient)
+    local ok, response = pcall(session.refreshClient.accounts, session.refreshClient, {
+      connectionData = assert(session.credentials.connectionData),
+      ticket = ticket,
+      fields = fields,
+      session = session:routexSession(),
+    })
+    if ok then
+      session:storeRefreshResponse(response)
+      return nil
+    end
+    local authorizationRequired = type(response) == "table"
+      and response.isInstanceOf
+      and (response:isInstanceOf(InterruptError) or response:isInstanceOf(UnauthorizedError))
+    if not authorizationRequired or not session.interactive then
+      error(response, 0)
+    end
+    session.credentials.connectionData = nil
+    session:resetInterruptState()
+    session.savedSession = nil
+  elseif currencyAware and not session.interactive and session.sessionType ~= "new account" then
+    error("Authorize this bank access with a manual refresh in MoneyMoney.", 0)
+  end
+
   local ticket = session.ticketGenerator:accounts(MM.uuid())
   prepareCall(session, Service.Accounts, ticket, session.client)
-  log:debug("Calling accounts service")
-
   return session.client:accounts({
     credentials = session.credentials,
     ticket = ticket,
-    fields = util.values(AccountField),
-    filter = {
-      notEq = {
-        AccountField.Iban,
-        nil,
-      },
-    },
+    fields = fields,
+    filter = filter,
     recurringConsents = true,
     session = session:routexSession(),
   })
@@ -237,19 +268,15 @@ end
 
 ---Call the `Transactions` service.
 ---@param session YAXI.MoneyMoney.Session
----@param iban string
----@param currency string?
+---@param account YAXI.RoutexClient.AccountReference
 ---@param since integer POSIX timestamp
 ---@return YAXI.RoutexClient.OBResponse? obResponse `nil` if the refresh client completed the call (see `Session:resultData`)
-function M.callTransactions(session, iban, currency, since)
+function M.callTransactions(session, account, since)
   ---Account and date range live in the ticket.
   ---@return string ticket
   local function transactionsTicket()
     return session.ticketGenerator:transactions(MM.uuid(), {
-      account = {
-        iban = iban,
-        currency = currency,
-      },
+      account = account,
       range = {
         from = transactionMapping.timestampToDate(since),
       },
@@ -257,7 +284,6 @@ function M.callTransactions(session, iban, currency, since)
   end
 
   return tryRefresh(session, function()
-    log:debug("Refreshing transactions for %s (since=%s)", iban, transactionMapping.timestampToDate(since))
     local ticket = transactionsTicket()
     prepareCall(session, Service.Transactions, ticket, session.refreshClient)
 
@@ -267,7 +293,6 @@ function M.callTransactions(session, iban, currency, since)
       session = session:routexSession(),
     })
   end, function()
-    log:debug("Calling transactions service for %s (since=%s)", iban, transactionMapping.timestampToDate(since))
     local ticket = transactionsTicket()
     prepareCall(session, Service.Transactions, ticket, session.client)
 
@@ -319,6 +344,7 @@ end
 ---@param mmPaymentType MM.PaymentTypeConst
 ---@return YAXI.RoutexClient.OBResponse
 function M.callTransfer(session, account, payment, mmPaymentType)
+  assert(session.connection:allowsPayments(), "Payments are disabled for this bank connection.")
   local ticket = session.ticketGenerator:transfer(MM.uuid())
   prepareCall(session, Service.Transfer, ticket, session.client)
 
