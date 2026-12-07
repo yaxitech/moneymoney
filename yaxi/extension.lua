@@ -399,7 +399,8 @@ function YAXI.InitializeSession2(protocol, bankCode, step, credentials, interact
       local hasConsent = sess:canRefresh()
       if needsAccounts then
         local priorRows = storage.getProviderAccounts()
-        sess.rediscovery = #priorRows > 0 or hasConsent
+        -- Consent can persist from setup before any accounts were offered to MoneyMoney.
+        sess.rediscovery = #priorRows > 0 or storage.hasLegacyAccountKeys()
       elseif sessionType == "refresh" then
         loadCatalog(sess)
         if sess.completeAccountList then
@@ -423,12 +424,13 @@ function YAXI.InitializeSession2(protocol, bankCode, step, credentials, interact
   end)
 end
 
-function YAXI.ListAccounts(knownAccounts)
-  logCall("ListAccounts", "knownAccounts", knownAccounts)
+function YAXI.ListAccounts(_knownAccounts)
+  logCall("ListAccounts")
   return protected(function()
     if not session or not session.completeAccountList then
       return "The session initialization did not produce a valid list of accounts"
     end
+    -- MoneyMoney supplies knownAccounts for FinTS only. Web Banking uses MapAccount.
     if session.rediscovery and not session.existingAccounts then
       return "MoneyMoney did not supply the existing accounts for rediscovery. Their identities could not be verified."
     end

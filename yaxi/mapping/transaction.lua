@@ -15,7 +15,7 @@ local M = {}
 ---@param yyyymmdd string
 ---@return integer
 local function dateToTimestamp(yyyymmdd)
-  local year, month, day = yyyymmdd:match("(%d+)-(%d+)-(%d+)")
+  local year, month, day = yyyymmdd:match("^(%d%d%d%d)-(%d%d)-(%d%d)$")
   if not year or not month or not day then
     error("Invalid date format: " .. tostring(yyyymmdd))
   end
@@ -26,8 +26,10 @@ local function dateToTimestamp(yyyymmdd)
     day = tonumber(day),
     hour = 12,
   } --[[@as std.osdateparam]])
-  local utc = os.date("!*t", noon)
   local loc = os.date("*t", noon)
+  -- Lua normalizes out-of-range calendar dates when converting to a timestamp.
+  assert(loc.year == tonumber(year) and loc.month == tonumber(month) and loc.day == tonumber(day), "Invalid date")
+  local utc = os.date("!*t", noon)
   utc.isdst = loc.isdst
   local offset = os.difftime(os.time(loc), os.time(utc))
   return noon - 12 * 3600 + math.floor(offset)
@@ -212,6 +214,22 @@ local SETTLED_STATUS = {
   Paid = true,
 }
 
+---Whether MoneyMoney should treat this status as booked.
+---@param status YAXI.RoutexClient.Result.Transaction.Status
+---@return boolean
+function M.isBooked(status)
+  return SETTLED_STATUS[status] or false
+end
+
+---Select the first valid booking, transaction, or value date.
+---@param tx YAXI.RoutexClient.Result.Transaction
+---@return integer?
+function M.bookingDate(tx)
+  return M.safeDateToTimestamp(tx.bookingDate)
+    or M.safeDateToTimestamp(tx.transactionDate)
+    or M.safeDateToTimestamp(tx.valueDate)
+end
+
 ---Map a YAXI transaction to an `MM.Transaction`.
 ---Returns `nil` for transactions that cannot be mapped (e.g. missing amount)
 ---or that must not be reported (canceled).
@@ -231,10 +249,7 @@ function M.mapTransaction(tx)
 
   -- Pending transactions often carry only a value date; "now" would shift
   -- on every refresh
-  local bookingDate = M.safeDateToTimestamp(tx.bookingDate)
-    or M.safeDateToTimestamp(tx.transactionDate)
-    or M.safeDateToTimestamp(tx.valueDate)
-    or dateToTimestamp(os.date("%Y-%m-%d") --[[@as string]])
+  local bookingDate = M.bookingDate(tx) or dateToTimestamp(os.date("%Y-%m-%d") --[[@as string]])
 
   -- Creditor for debits, debtor for credits; a reversal keeps the parties of
   -- the original transaction
@@ -265,7 +280,7 @@ function M.mapTransaction(tx)
     timezone = "UTC",
     bookingDate = bookingDate,
     valueDate = M.safeDateToTimestamp(tx.valueDate),
-    booked = SETTLED_STATUS[tx.status] or false,
+    booked = M.isBooked(tx.status),
     name = party and party.name,
     accountNumber = party and party.iban,
     bankCode = party and party.bic,

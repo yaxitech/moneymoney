@@ -161,10 +161,11 @@ context("yaxi.result", function()
       assert.are_equal("P6PYPY6Y5N2YU", debit.mandateReference)
     end)
 
-    test("filters out unmappable transactions", function()
+    test("filters out canceled and unmappable pending transactions", function()
       local transactions = {
         TX_SALARY,
-        { status = "Booked" }, -- no amount → mapTransaction returns nil
+        { status = "Canceled", amount = { amount = "42", currency = "EUR" } },
+        { status = "Pending" },
       }
       local token = encodeResultJWT(transactions)
       local sess = mockSession()
@@ -173,6 +174,60 @@ context("yaxi.result", function()
       result.cacheTransactions(sess, sess:resultData())
 
       assert.are_equal(1, #sess.transactionsCache[DEMO_KEY].rows)
+    end)
+
+    test("rejects booked transactions without a valid amount and preserves the cache", function()
+      local sess = mockSession()
+      result.cacheTransactions(sess, { TX_DIRECT_DEBIT })
+      local previous = sess.transactionsCache[DEMO_KEY]
+      sess.transactionRequest = { key = DEMO_KEY, since = -1 }
+      local invalidRows = {
+        { status = "Booked", bookingDate = "2025-02-10" },
+        { status = "Invoiced", bookingDate = "2025-02-10", amount = { amount = "invalid", currency = "EUR" } },
+        { status = "Paid", bookingDate = "2025-02-10", amount = { amount = "1e999", currency = "EUR" } },
+      }
+      for _, invalid in ipairs(invalidRows) do
+        local ok, err = pcall(result.cacheTransactions, sess, { TX_SALARY, invalid })
+        assert.is_false(ok)
+        assert.matches("without a valid amount", tostring(err))
+        assert.are_equal(previous, sess.transactionsCache[DEMO_KEY])
+        assert.are_equal(-1, sess.transactionRequest.since)
+      end
+    end)
+
+    test("rejects booked transactions with missing or invalid dates instead of dating them today", function()
+      local sess = mockSession()
+      local invalid = { status = "Booked", amount = { amount = "42", currency = "EUR" } }
+      local ok, err = pcall(result.cacheTransactions, sess, { invalid })
+      assert.is_false(ok)
+      assert.matches("without a valid date", tostring(err))
+      assert.is_nil(sess.transactionsCache)
+
+      invalid.bookingDate = "2025-02-30"
+      invalid.transactionDate = "invalid"
+      invalid.valueDate = "2025-02-11 trailing text"
+      ok, err = pcall(result.cacheTransactions, sess, { invalid })
+      assert.is_false(ok)
+      assert.matches("without a valid date", tostring(err))
+      assert.is_nil(sess.transactionsCache)
+    end)
+
+    test("uses a valid transaction or value date when the booking date is unusable", function()
+      local sess = mockSession()
+      result.cacheTransactions(sess, {
+        {
+          status = "Booked",
+          amount = { amount = "42", currency = "EUR" },
+          bookingDate = "2025-02-30",
+          transactionDate = "2025-02-12",
+          valueDate = "2025-02-11",
+        },
+        { status = "Booked", amount = { amount = "43", currency = "EUR" }, valueDate = "2025-02-11" },
+      })
+      local rows = sess.transactionsCache[DEMO_KEY].rows
+      local timestampToDate = require("yaxi.mapping.transaction").timestampToDate
+      assert.are_equal("2025-02-12", timestampToDate(rows[1].bookingDate))
+      assert.are_equal("2025-02-11", timestampToDate(rows[2].bookingDate))
     end)
   end)
 

@@ -10,6 +10,7 @@ local balanceMapping = require("yaxi.mapping.balance")
 local base64 = require("routex-client.util.base64")
 local jwt = require("routex-client.jwt")
 local standingOrderMapping = require("yaxi.mapping.standing_order")
+local transactionMapping = require("yaxi.mapping.transaction")
 
 local M = {}
 
@@ -111,6 +112,11 @@ function M.cacheTransactions(sess, yaxiTransactions)
   local transactions = {} ---@type MM.Transaction[]
   local byId = {} ---@type table<string, MM.Transaction[]>
   for _, tx in ipairs(yaxiTransactions or {}) do
+    if transactionMapping.isBooked(tx.status) then
+      local amount = type(tx.amount) == "table" and tonumber(tx.amount.amount)
+      assert(amount and math.abs(amount) < math.huge, "YAXI returned a booked transaction without a valid amount.")
+      assert(transactionMapping.bookingDate(tx), "YAXI returned a booked transaction without a valid date.")
+    end
     local mapped = sess.connection:mapTransaction(tx)
     if mapped then
       assert(

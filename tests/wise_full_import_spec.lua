@@ -135,15 +135,15 @@ context("Wise full import through MoneyMoney callbacks", function()
   local balances = {} ---@type table[]
   local newConsent = ""
 
-  local function initialize(sessionType, step, credentials)
-    return InitializeSession2(ProtocolWebBanking, BANK, step or 1, credentials or {}, true, {}, sessionType)
+  local function initialize(sessionType, step, credentials, bank)
+    return InitializeSession2(ProtocolWebBanking, bank or BANK, step or 1, credentials or {}, true, {}, sessionType)
   end
 
-  local function initializeWithConsent(sessionType)
-    local challenge = initialize(sessionType)
+  local function initializeWithConsent(sessionType, bank)
+    local challenge = initialize(sessionType, nil, nil, bank)
     assert(type(challenge) == "table")
     check.are.equal("sample-state", challenge.state)
-    check.is_nil(initialize(sessionType, 2, { "sample-code", "", false }))
+    check.is_nil(initialize(sessionType, 2, { "sample-code", "", false }, bank))
   end
 
   local function receivedAccounts()
@@ -352,6 +352,27 @@ context("Wise full import through MoneyMoney callbacks", function()
     check.are.same(forward, reverse)
   end)
 
+  test("allows first-time discovery when only consent is already stored", function()
+    storage.setConnectionData(WISE_ID, newConsent)
+    initializeWithConsent("new account")
+    local _, list = receivedAccounts()
+    check.are.equal(7, #list)
+  end)
+
+  test("guards legacy rediscovery when only account references remain in storage", function()
+    LocalStorage["yaxi-preferred-account-references"] = { ["number:AUD:004821"] = true }
+    storage.setConnectionData(WISE_ID, newConsent)
+    initializeWithConsent("new account")
+
+    local uncertain = ListAccounts({})
+    assert(type(uncertain) == "string")
+    check.matches("existing accounts for rediscovery", uncertain)
+    local existing = { accountNumber = "004821", subAccount = "AUD", currency = "AUD" }
+    check.is_nil(MapAccount(existing))
+    local mapped = receivedAccounts()
+    check.are.same(existing, mapped.AUD)
+  end)
+
   test("reserves an installed account identity when an earlier-sorting sibling appears", function()
     local gbp = { iban = SHARED_IBAN, currency = "GBP", displayName = "Original" }
     accounts = { gbp }
@@ -377,10 +398,7 @@ context("Wise full import through MoneyMoney callbacks", function()
     local provider =
       { iban = EUR_IBAN, number = "00042", currency = "EUR", productName = "Space", displayName = "Updated Space" }
     accounts = { provider }
-    local bank = "YAXI N26"
-    local challenge = InitializeSession2(ProtocolWebBanking, bank, 1, {}, true, {}, "new account")
-    assert(type(challenge) == "table")
-    check.is_nil(InitializeSession2(ProtocolWebBanking, bank, 2, { "sample-code", "", false }, true, {}, "new account"))
+    initializeWithConsent("new account", "YAXI N26")
     local existing = {
       iban = EUR_IBAN,
       accountNumber = "00042",
@@ -403,6 +421,35 @@ context("Wise full import through MoneyMoney callbacks", function()
     local mapped = receivedAccounts()
     check.are.same(update, mapped.EUR)
     check.are.equal(9, refreshed(update).balance)
+  end)
+
+  test("does not merge N26 Spaces whose MoneyMoney subAccounts share a YAXI reference", function()
+    local bank = "YAXI N26"
+    local connection = require("yaxi.connections").registry[bank]
+    local function space(name)
+      return { iban = EUR_IBAN, number = "00042", currency = "EUR", productName = "Space", displayName = name }
+    end
+    local first, second = space("Holiday"), space("Repairs")
+    accounts = { first, second, { iban = SHARED_IBAN, number = "00043", currency = "EUR" } }
+
+    initializeWithConsent("new account", bank)
+    local _, list = receivedAccounts()
+    check.are.equal(1, #list)
+    check.are.equal("00043", assert(list[1]).accountNumber)
+    EndSession()
+
+    initializeWithConsent("new account", bank)
+    local calls = #requests
+    for _, provider in ipairs({ first, second }) do
+      local existing = connection:mapAccount(provider)
+      check.are.equal(provider.displayName, existing.subAccount)
+      check.is_nil(MapAccount(existing))
+      check.matches("ambiguous account identifier", rejected(existing))
+    end
+    local rediscovered = ListAccounts({})
+    assert(type(rediscovered) == "string")
+    check.matches("ambiguous account identifier", rediscovered)
+    check.are.equal(calls, #requests)
   end)
 
   test("matches split balance rows and transactions in either response and refresh order", function()

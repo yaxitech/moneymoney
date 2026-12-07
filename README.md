@@ -24,6 +24,8 @@ The extension currently has built-in support for the following banks:
 
 Choose **YAXI Wise** when adding a Wise account. This beta connection offers read-only access to balances and transactions for currency accounts with local account numbers or IBANs, including IBANs shared across currencies.
 
+N26 Spaces that share both their IBAN and account number in the same currency cannot be imported individually. YAXI balance and transaction references use an IBAN or account number with currency, and have no field for MoneyMoney's sub-account identifier.
+
 Contributions adding support for more banks [are welcome](CONTRIBUTING.md).
 
 ## Setup
