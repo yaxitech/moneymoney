@@ -85,15 +85,11 @@ context("yaxi.traces", function()
       }
     end
 
-    ---@param which "refresh"|"interactive"|nil Which client is the active one
-    local function mockSession(which)
-      local interactive = fakeClient("interactive")
-      local refresh = fakeClient("refresh")
+    local function mockSession()
+      local client = fakeClient("client")
       ---@type any
       local session = {
-        client = interactive,
-        refreshClient = refresh,
-        activeClient = (which == "refresh" and refresh) or (which == "interactive" and interactive) or nil,
+        client = client,
         connection = { service = "MockBank" },
         ticketGenerator = {
           accounts = function()
@@ -103,7 +99,7 @@ context("yaxi.traces", function()
         activeService = "balances",
         activeTicket = "active-ticket",
       }
-      return session, interactive, refresh
+      return session, client
     end
 
     local function readFile(path)
@@ -126,33 +122,15 @@ context("yaxi.traces", function()
       ticketMod.getId = origGetId
     end)
 
-    test("fetches the trace from the client that issued the failing call", function()
-      local session, interactive, refresh = mockSession("refresh")
+    test("writes the encrypted trace of the failing call", function()
+      local session, client = mockSession()
 
       local path = traces.write(session)
 
       assert.is_string(path)
       ---@cast path string
-      -- The failing call went through the refresh client: fetch its trace, not
-      -- the interactive client's (stale) one.
-      assert.are_same({ "refresh-trace-id" }, refresh.fetched)
-      assert.are_equal(0, #interactive.fetched)
-
-      local content = readFile(path)
-      assert.is_truthy(content:find("\nrefresh\n", 1, true))
-      assert.is_falsy(content:find("\ninteractive\n", 1, true))
-      os.remove(path)
-    end)
-
-    test("falls back to the interactive client when no active client is set", function()
-      local session, interactive, refresh = mockSession(nil)
-
-      local path = traces.write(session)
-
-      assert.is_string(path)
-      ---@cast path string
-      assert.are_same({ "interactive-trace-id" }, interactive.fetched)
-      assert.are_equal(0, #refresh.fetched)
+      assert.are_same({ "client-trace-id" }, client.fetched)
+      assert.is_truthy(readFile(path):find("\nclient\n", 1, true))
       os.remove(path)
     end)
   end)

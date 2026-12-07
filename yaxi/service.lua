@@ -11,6 +11,7 @@ local Confirmation = rc.Confirmation
 local Selection = rc.Selection
 local Field = rc.Field
 local InterruptError = rc.InterruptError
+local Result = rc.Result
 
 local enum = require("yaxi.enum")
 local http = require("routex-client.http")
@@ -102,11 +103,9 @@ end
 ---@param session YAXI.MoneyMoney.Session
 ---@param serviceName YAXI.RoutexClient.Service
 ---@param ticket string Signed YAXI ticket JWT
----@param client YAXI.RoutexClient.Core Client issuing the call (so its trace is fetched on error)
-local function prepareCall(session, serviceName, ticket, client)
+local function prepareCall(session, serviceName, ticket)
   session.activeTicket = ticket
   session.activeService = serviceName
-  session.activeClient = client
   recordCall(serviceName)
 end
 
@@ -163,22 +162,43 @@ local function handleRedirect(session, svc, client, oauthCode)
   })
 end
 
----Run a read service call through the non-interactive `RoutexRefreshClient` when
----possible (see `Session:canRefresh`), otherwise through the interactive
----`RoutexClient`. Refresh-client errors propagate: a background refresh that needs an
----interactive step (SCA) or hits the refresh limit surfaces as a manual-refresh
----message rather than an automatic interactive call, which in a background session
----would trigger a surprise SCA (e.g., a push notification from the banking app).
+---Access options for a read service call (balances, transactions).
+---
+---A background session with stored `connectionData` (see `Session:useConnectionData`)
+---passes only the `connectionData`, otherwise the login credentials. YAXI forwards the
+---caller's IP to the bank in both cases, so the user counts as in session.
 ---@param session YAXI.MoneyMoney.Session
----@param refreshFn fun(): YAXI.RoutexRefreshClient.Response
----@param interactiveFn fun(): YAXI.RoutexClient.OBResponse
----@return YAXI.RoutexClient.OBResponse? obResponse `nil` if the refresh client completed the call (see `Session:resultData`)
-local function tryRefresh(session, refreshFn, interactiveFn)
-  if not session:canRefresh() then
-    return interactiveFn()
+---@param ticket string
+---@return YAXI.RoutexClient.AccessOptions
+local function accessOptions(session, ticket)
+  if session:useConnectionData() then
+    return {
+      connectionData = session.credentials.connectionData,
+      ticket = ticket,
+      session = session:routexSession(),
+    }
   end
-  session:storeRefreshResponse(refreshFn())
-  return nil
+  return {
+    credentials = session.credentials,
+    ticket = ticket,
+    recurringConsents = true,
+    session = session:routexSession(),
+  }
+end
+
+---Reject an interrupt on a `connectionData`-only call. YAXI reports a required
+---interactive step there as `InterruptError`; this guards against a `Dialog` or
+---`Redirect` anyway, since a background session must not prompt the user (e.g., a
+---surprise push notification from the banking app). The resulting `InterruptError`
+---surfaces as a manual-refresh message (see `errors.errorHandler`).
+---@param session YAXI.MoneyMoney.Session
+---@param obResponse YAXI.RoutexClient.OBResponse
+---@return YAXI.RoutexClient.OBResponse
+local function checkBackgroundResponse(session, obResponse)
+  if session:useConnectionData() and not obResponse:isInstanceOf(Result) then
+    error(InterruptError:new())
+  end
+  return obResponse
 end
 
 ---Call the `Accounts` service.
@@ -186,7 +206,7 @@ end
 ---@return YAXI.RoutexClient.OBResponse
 function M.callAccounts(session)
   local ticket = session.ticketGenerator:accounts(MM.uuid())
-  prepareCall(session, Service.Accounts, ticket, session.client)
+  prepareCall(session, Service.Accounts, ticket)
   log:debug("Calling accounts service")
 
   return session.client:accounts({
@@ -207,32 +227,15 @@ end
 ---Call the `Balances` service for one or more accounts.
 ---@param session YAXI.MoneyMoney.Session
 ---@param accounts YAXI.RoutexClient.AccountReference[]
----@return YAXI.RoutexClient.OBResponse? obResponse `nil` if the refresh client completed the call (see `Session:resultData`)
+---@return YAXI.RoutexClient.OBResponse
 function M.callBalances(session, accounts)
-  return tryRefresh(session, function()
-    local ticket = session.ticketGenerator:balances(MM.uuid())
-    prepareCall(session, Service.Balances, ticket, session.refreshClient)
-    log:debug("Refreshing balances for %d account(s)", #accounts)
+  local ticket = session.ticketGenerator:balances(MM.uuid())
+  prepareCall(session, Service.Balances, ticket)
+  log:debug("Calling balances service for %d account(s)", #accounts)
 
-    return session.refreshClient:balances({
-      accounts = accounts,
-      connectionData = assert(session.credentials.connectionData),
-      ticket = ticket,
-      session = session:routexSession(),
-    })
-  end, function()
-    local ticket = session.ticketGenerator:balances(MM.uuid())
-    prepareCall(session, Service.Balances, ticket, session.client)
-    log:debug("Calling balances service for %d account(s)", #accounts)
-
-    return session.client:balances({
-      accounts = accounts,
-      credentials = session.credentials,
-      ticket = ticket,
-      recurringConsents = true,
-      session = session:routexSession(),
-    })
-  end)
+  local options = accessOptions(session, ticket) --[[@as YAXI.RoutexClient.BalancesOptions]]
+  options.accounts = accounts
+  return checkBackgroundResponse(session, session.client:balances(options))
 end
 
 ---Call the `Transactions` service.
@@ -240,44 +243,23 @@ end
 ---@param iban string
 ---@param currency string?
 ---@param since integer POSIX timestamp
----@return YAXI.RoutexClient.OBResponse? obResponse `nil` if the refresh client completed the call (see `Session:resultData`)
+---@return YAXI.RoutexClient.OBResponse
 function M.callTransactions(session, iban, currency, since)
-  ---Account and date range live in the ticket.
-  ---@return string ticket
-  local function transactionsTicket()
-    return session.ticketGenerator:transactions(MM.uuid(), {
-      account = {
-        iban = iban,
-        currency = currency,
-      },
-      range = {
-        from = transactionMapping.timestampToDate(since),
-      },
-    })
-  end
+  -- Account and date range live in the ticket
+  local ticket = session.ticketGenerator:transactions(MM.uuid(), {
+    account = {
+      iban = iban,
+      currency = currency,
+    },
+    range = {
+      from = transactionMapping.timestampToDate(since),
+    },
+  })
+  prepareCall(session, Service.Transactions, ticket)
+  log:debug("Calling transactions service for %s (since=%s)", iban, transactionMapping.timestampToDate(since))
 
-  return tryRefresh(session, function()
-    log:debug("Refreshing transactions for %s (since=%s)", iban, transactionMapping.timestampToDate(since))
-    local ticket = transactionsTicket()
-    prepareCall(session, Service.Transactions, ticket, session.refreshClient)
-
-    return session.refreshClient:transactions({
-      connectionData = assert(session.credentials.connectionData),
-      ticket = ticket,
-      session = session:routexSession(),
-    })
-  end, function()
-    log:debug("Calling transactions service for %s (since=%s)", iban, transactionMapping.timestampToDate(since))
-    local ticket = transactionsTicket()
-    prepareCall(session, Service.Transactions, ticket, session.client)
-
-    return session.client:transactions({
-      credentials = session.credentials,
-      ticket = ticket,
-      recurringConsents = true,
-      session = session:routexSession(),
-    })
-  end)
+  local options = accessOptions(session, ticket) --[[@as YAXI.RoutexClient.TransactionsOptions]]
+  return checkBackgroundResponse(session, session.client:transactions(options))
 end
 
 ---Call the `StandingOrders` service.
@@ -294,7 +276,7 @@ function M.callStandingOrders(session, iban, currency)
       currency = currency,
     },
   })
-  prepareCall(session, Service.StandingOrders, ticket, session.client)
+  prepareCall(session, Service.StandingOrders, ticket)
   log:debug("Calling standing orders service for %s", iban)
 
   local ok, res = pcall(session.client.standingOrders, session.client, {
@@ -320,7 +302,7 @@ end
 ---@return YAXI.RoutexClient.OBResponse
 function M.callTransfer(session, account, payment, mmPaymentType)
   local ticket = session.ticketGenerator:transfer(MM.uuid())
-  prepareCall(session, Service.Transfer, ticket, session.client)
+  prepareCall(session, Service.Transfer, ticket)
 
   local product = session.connection:paymentProduct(mmPaymentType)
   log:debug("Calling transfer service (product=%s, amount=%s %s)", product, payment.amount, payment.currency or "EUR")

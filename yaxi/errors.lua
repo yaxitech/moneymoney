@@ -41,17 +41,17 @@ function M.errorHandler(session, err)
   local userMessage = (yaxiErr --[[@as table]])["userMessage"]
 
   if yaxiErr:isInstanceOf(InterruptError) then
-    -- Expected control flow, not a failure: a non-interactive refresh hit an
-    -- SCA requirement. Keep `connectionData` and skip the trace; the next
-    -- interactive session falls back to the interactive client automatically.
+    -- Expected control flow, not a failure: a background refresh with only
+    -- `connectionData` hit an SCA requirement. Keep `connectionData` and skip the
+    -- trace; the next interactive session passes the login credentials and can
+    -- prompt for SCA.
     return "Your bank requires authorization (SCA) to refresh this account. "
       .. "Please refresh the account manually in MoneyMoney."
   end
 
   if yaxiErr:isInstanceOf(AccessExceededError) then
-    -- A background refresh hit the non-interactive refresh limit. Keep
-    -- `connectionData` and skip the trace; a manual (interactive) refresh is
-    -- not rate-limited.
+    -- A background refresh hit the bank's access limit. Keep `connectionData`
+    -- and skip the trace; a manual (interactive) refresh is not rate-limited.
     return "The automatic refresh limit has been reached. Please refresh the account manually in MoneyMoney."
   end
 

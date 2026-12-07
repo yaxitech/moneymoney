@@ -52,10 +52,7 @@ function M.write(session)
     return nil
   end
 
-  -- Fetch the trace from the client that issued the failing call. Each client
-  -- keeps its own `traceId`, so reading `session.client` would return a stale
-  -- trace when the call went through the refresh client.
-  local client = session.activeClient or session.client
+  local client = session.client
   local traceId = client:traceId()
   if not traceId or traceId == lastWrittenTraceId then
     return nil

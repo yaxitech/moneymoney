@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.7] - unreleased
+
+### Changed
+
+- Background refreshes of balances and transactions use the regular client now. If the bank requires authorization (SCA), the extension still asks for a manual refresh instead of prompting.
+
 ## [0.6] - 2026-11-10
 
 ### Fixed
