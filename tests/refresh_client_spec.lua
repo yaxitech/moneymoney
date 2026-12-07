@@ -99,28 +99,40 @@ context("RoutexRefreshClient integration", function()
       assert.are_equal(0, refreshCalls)
     end)
 
-    test("uses the interactive client for an interactive session even with connectionData", function()
-      local refreshCalls = 0
-      local sentinel = { kind = "obResponse" }
+    test("requires a foreground refresh when background consent is absent", function()
+      local interactiveCalls = 0
+      local sess = mockSession({
+        interactive = false,
+        client = {
+          balances = function()
+            interactiveCalls = interactiveCalls + 1
+          end,
+        },
+      })
+      local ok, reason = pcall(service.callBalances, sess, ACCOUNT_REFS)
+      assert.is_false(ok)
+      assert.matches("manual refresh", tostring(reason))
+      assert.are_equal(0, interactiveCalls)
+    end)
+
+    test("reuses consent for a foreground refresh", function()
+      local interactiveCalls = 0
       local sess = mockSession({
         interactive = true,
         connectionData = "blob",
         refreshClient = {
           balances = function()
-            refreshCalls = refreshCalls + 1
+            return { result = { balances = {} } }
           end,
         },
         client = {
           balances = function()
-            return sentinel
+            interactiveCalls = interactiveCalls + 1
           end,
         },
       })
-
-      local obResponse = service.callBalances(sess, ACCOUNT_REFS)
-
-      assert.are_equal(sentinel, obResponse)
-      assert.are_equal(0, refreshCalls)
+      assert.is_nil(service.callBalances(sess, ACCOUNT_REFS))
+      assert.are_equal(0, interactiveCalls)
     end)
 
     test("uses the refresh client for a non-interactive session", function()

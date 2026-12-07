@@ -20,7 +20,7 @@ local BANK = "YAXI Wise"
 local SHARED_IBAN = "GB00000000000000000001"
 local EUR_IBAN = "BE00000000000001"
 local KEY = "offline-test-secret"
-local SINCE = 1738540800
+local SINCE = os.time() - 30 * 86400
 local WISE_ID = "connection-573e9be6-4c1c-4ac4-b4e6-83a0f1dc8057"
 
 local function fixtureAccounts()
@@ -57,7 +57,7 @@ end
 
 context("Wise currency account identity", function()
   test("keeps shared IBANs and numbers separate by currency", function()
-    local catalog = accountReference.catalog(fixtureAccounts(), {})
+    local catalog = accountReference.catalog(fixtureAccounts())
     check.are.equal(7, #catalog.accounts)
     for _, currency in ipairs({ "CHF", "GBP" }) do
       local account = assert(accountReference.lookup(catalog, { iban = SHARED_IBAN, currency = currency }))
@@ -78,9 +78,9 @@ context("Wise currency account identity", function()
       { number = "010003", currency = "AUD" },
       { number = "01 0003", currency = "AUD" },
       { number = "010004" },
-    }, {})
-    check.are.equal(2, #catalog.accounts)
-    check.are.equal(3, catalog.ambiguous)
+    })
+    check.are.equal(4, #catalog.accounts)
+    check.are.equal(1, catalog.ambiguous)
     local first = assert(accountReference.lookupMoneyMoney(catalog, {
       iban = SHARED_IBAN,
       accountNumber = "010001",
@@ -93,19 +93,30 @@ context("Wise currency account identity", function()
     check.matches("ambiguous", assert(reason))
   end)
 
-  test("keeps a recorded number when the provider later supplies an IBAN", function()
+  test("resolves the installed account number when the provider later supplies an IBAN", function()
     local accounts = { { number = "00042", currency = "USD", iban = "US00000042" } }
-    local catalog = accountReference.catalog(accounts, { ["number:USD:00042"] = true })
-    check.are.same({ number = "00042", currency = "USD" }, catalog.references[1])
+    local catalog = accountReference.catalog(accounts)
+    check.are.same({ iban = "US00000042", currency = "USD" }, assert(catalog.accounts[1]).reference)
     local account = assert(accountReference.lookupMoneyMoney(catalog, { accountNumber = "00042", currency = "USD" }))
-    check.are.equal("number:USD:00042", account.key)
+    check.are.equal("iban:USD:US00000042", account.key)
+  end)
+
+  test("matches a unique legacy IBAN without currency and rejects an unavailable alias", function()
+    local catalog = accountReference.catalog({
+      { iban = SHARED_IBAN, number = "00042" },
+      { iban = EUR_IBAN, status = "Blocked" },
+    })
+    local entry = assert(accountReference.lookupMoneyMoney(catalog, { iban = SHARED_IBAN, accountNumber = "00042" }))
+    check.are.same({ iban = SHARED_IBAN }, entry.reference)
+    check.is_nil(accountReference.lookupMoneyMoney(catalog, { iban = EUR_IBAN, currency = "EUR" }))
+    check.is_nil(accountReference.lookupMoneyMoney(catalog, { accountNumber = "unknown", currency = "GBP" }))
   end)
 
   test("rejects identities assembled from different provider accounts", function()
     local catalog = accountReference.catalog({
       { iban = SHARED_IBAN, currency = "EUR" },
       { iban = EUR_IBAN, number = "00043", currency = "EUR" },
-    }, {})
+    })
     local wrong = accountReference.lookupMoneyMoney(catalog, {
       iban = SHARED_IBAN,
       accountNumber = "00043",
@@ -120,7 +131,7 @@ context("Wise full import through MoneyMoney callbacks", function()
   local accounts = {} ---@type YAXI.RoutexClient.Result.Account[]
   local requests = {} ---@type { endpoint: string, data: table, claim: table? }[]
   local transactions = {} ---@type table<string, table[]>
-  local overrides = {} ---@type { missingAccounts: table[]?, balanceAuthorizationRequired: boolean?, denyConsent: boolean?, legacyBank: boolean? }
+  local overrides = {} ---@type { missingAccounts: table[]?, balanceAuthorizationRequired: boolean? }
   local balances = {} ---@type table[]
   local newConsent = ""
 
@@ -207,11 +218,7 @@ context("Wise full import through MoneyMoney callbacks", function()
     routexClient._request = function(_, _ticket, endpoint, data)
       requests[#requests + 1] = { endpoint = endpoint, data = data }
       if endpoint == "accounts/service" then
-        if overrides.legacyBank then
-          check.are.same({ NotEq = { "Iban", "____NULL_MARKER____" } }, data.filter)
-        else
-          check.is_nil(data.filter)
-        end
+        check.is_nil(data.filter)
         check.is_true(data.recurringConsents)
         return response({
           Redirect = {
@@ -229,9 +236,6 @@ context("Wise full import through MoneyMoney callbacks", function()
       requests[#requests + 1] = { endpoint = endpoint, data = data, claim = claim }
       if endpoint == "accounts/non-interactive" then
         check.is_nil(data.filter)
-        if overrides.denyConsent then
-          return response({ Unauthorized = {} })
-        end
         return response({ result = accounts })
       end
       check.are.equal(newConsent, base64.decode(data.connectionData))
@@ -260,10 +264,11 @@ context("Wise full import through MoneyMoney callbacks", function()
     check.are.equal(7, #list)
     check.are.equal("004821", mapped.AUD.accountNumber)
     check.is_nil(mapped.AUD.iban)
-    check.are.equal("AUD", mapped.AUD.subAccount)
+    check.is_nil(mapped.AUD.subAccount)
+    check.are.equal("CAD", mapped.CAD.subAccount)
     check.are.equal(SHARED_IBAN, mapped.GBP.accountNumber)
-    check.are.equal("GBP", mapped.GBP.subAccount)
-    check.are.equal("CHF", mapped.CHF.subAccount)
+    check.is_nil(mapped.GBP.subAccount)
+    check.is_nil(mapped.CHF.subAccount)
     check.are.equal(EUR_IBAN, mapped.EUR.iban)
     check.is_nil(mapped.SGD)
 
@@ -290,18 +295,138 @@ context("Wise full import through MoneyMoney callbacks", function()
 
   test("refreshes legacy accounts under the same bank access without remapping their fields", function()
     storage.setConnectionData(WISE_ID, newConsent)
-    storage.setAccountsData({ [SHARED_IBAN] = { currency = "GBP" } })
-    storage.setAccounts({ { iban = SHARED_IBAN, currency = "GBP" } })
+    LocalStorage[require("yaxi.enum").StorageKey.AccountsData] = { [SHARED_IBAN] = { currency = "GBP" } }
+    LocalStorage[require("yaxi.enum").StorageKey.Accounts] = { { iban = SHARED_IBAN, currency = "GBP" } }
     local old = { iban = SHARED_IBAN, accountNumber = "008100", currency = "CHF", subAccount = "" }
     check.is_nil(initialize("refresh"))
-    check.are.equal(old, MapAccount(old))
+    check.is_nil(MapAccount(old))
     check.are.equal(101.21, refreshed(old).balance)
     check.are.equal("", old.subAccount)
     check.are.equal("008100", old.accountNumber)
     local history = storage.getLastRefresh()
     check.is_truthy(history["iban:CHF:" .. SHARED_IBAN])
     check.is_nil(history["iban:GBP:" .. SHARED_IBAN])
+    check.are.equal("balances/non-interactive", assert(requests[1]).endpoint)
+  end)
+
+  test("rehydrates legacy number accounts once when the former key set has no rows", function()
+    LocalStorage["yaxi-preferred-account-references"] = { ["number:AUD:004821"] = true }
+    LocalStorage[require("yaxi.enum").StorageKey.Accounts] = { { iban = SHARED_IBAN, currency = "GBP" } }
+    storage.setConnectionData(WISE_ID, newConsent)
+    local account = { accountNumber = "004821", subAccount = "AUD", currency = "AUD" }
+    check.is_nil(initialize("refresh"))
     check.are.equal("accounts/non-interactive", assert(requests[1]).endpoint)
+    check.are.equal(12.34, refreshed(account).balance)
+    EndSession()
+    local before = #requests
+    check.is_nil(initialize("refresh"))
+    check.are.equal(before, #requests)
+    check.are.equal(12.34, refreshed(account).balance)
+  end)
+
+  test("keeps a shared identifier separate on a normal connection regardless of discovery order", function()
+    local chf = { iban = SHARED_IBAN, currency = "CHF" }
+    local gbp = { iban = SHARED_IBAN, currency = "GBP" }
+    local aud = { number = "004821", currency = "AUD" }
+    local function discover(rows)
+      accounts = rows
+      local bank = "YAXI DKB"
+      local challenge = InitializeSession2(ProtocolWebBanking, bank, 1, {}, true, {}, "new account")
+      assert(type(challenge) == "table")
+      check.is_nil(
+        InitializeSession2(ProtocolWebBanking, bank, 2, { "sample-code", "", false }, true, {}, "new account")
+      )
+      return receivedAccounts()
+    end
+    local forward = discover({ chf, gbp, aud })
+    check.are.equal(forward.CHF.accountNumber, forward.GBP.accountNumber)
+    check.is_nil(forward.CHF.subAccount)
+    check.are.equal("GBP", forward.GBP.subAccount)
+    check.are.equal("004821", forward.AUD.accountNumber)
+    check.are.equal(12.34, refreshed(forward.AUD).balance)
+    EndSession()
+    for key in pairs(LocalStorage) do
+      LocalStorage[key] = nil
+    end
+    local reverse = discover({ aud, gbp, chf })
+    check.are.same(forward, reverse)
+  end)
+
+  test("reserves an installed account identity when an earlier-sorting sibling appears", function()
+    local gbp = { iban = SHARED_IBAN, currency = "GBP", displayName = "Original" }
+    accounts = { gbp }
+    initializeWithConsent("new account")
+    local initial = receivedAccounts()
+    local old = initial.GBP
+    old.subAccount = ""
+    old.bankCode = "unchanged"
+    check.is_nil(MapAccount(old))
+    EndSession()
+    accounts = { { iban = SHARED_IBAN, currency = "CHF" }, gbp }
+    initializeWithConsent("new account")
+    local uncertain = ListAccounts({})
+    assert(type(uncertain) == "string")
+    check.matches("existing accounts for rediscovery", uncertain)
+    check.is_nil(MapAccount(old))
+    local nextAccounts = receivedAccounts()
+    check.are.same(old, nextAccounts.GBP)
+    check.are.equal("CHF", nextAccounts.CHF.subAccount)
+  end)
+
+  test("keeps existing N26 Space identity while applying provider metadata", function()
+    local provider =
+      { iban = EUR_IBAN, number = "00042", currency = "EUR", productName = "Space", displayName = "Updated Space" }
+    accounts = { provider }
+    local bank = "YAXI N26"
+    local challenge = InitializeSession2(ProtocolWebBanking, bank, 1, {}, true, {}, "new account")
+    assert(type(challenge) == "table")
+    check.is_nil(InitializeSession2(ProtocolWebBanking, bank, 2, { "sample-code", "", false }, true, {}, "new account"))
+    local existing = {
+      iban = EUR_IBAN,
+      accountNumber = "00042",
+      currency = "EUR",
+      subAccount = "CHF",
+      bankCode = "old-bank",
+      bic = "old-bic",
+      name = "Original Space",
+      type = AccountTypeSavings,
+    }
+    local update = MapAccount(existing)
+    assert(type(update) == "table")
+    check.are.equal("Updated Space", update.name)
+    check.are.equal("CHF", update.subAccount)
+    check.are.equal("00042", update.accountNumber)
+    check.are.equal("EUR", update.currency)
+    check.are.equal(EUR_IBAN, update.iban)
+    check.are.equal("old-bank", update.bankCode)
+    check.are.equal("old-bic", update.bic)
+    local mapped = receivedAccounts()
+    check.are.same(update, mapped.EUR)
+    check.are.equal(9, refreshed(update).balance)
+  end)
+
+  test("matches split balance rows and transactions in either response and refresh order", function()
+    local chfRef, gbpRef = { iban = SHARED_IBAN, currency = "CHF" }, { iban = SHARED_IBAN, currency = "GBP" }
+    local chf = { account = chfRef, balances = { { currency = "CHF", amount = "11", balanceType = "Booked" } } }
+    local gbp = { account = gbpRef, balances = { { currency = "GBP", amount = "22", balanceType = "Booked" } } }
+    transactions[identityKey(chfRef)] = { booked("CHF", "same-id", { "CHF line" }, "11") }
+    transactions[identityKey(gbpRef)] = { booked("GBP", "same-id", { "GBP line" }, "22") }
+    local function verify(order, first, second)
+      balances = order
+      check.is_nil(initialize("refresh"))
+      local expected = { CHF = 11, GBP = 22 }
+      for _, ref in ipairs({ first, second }) do
+        local actual = refreshed(ref)
+        check.are.equal(expected[ref.currency], actual.balance)
+        check.are.equal(ref.currency .. " line", assert(assert(actual.transactions)[1]).purpose)
+      end
+      EndSession()
+    end
+    initializeWithConsent("new account")
+    receivedAccounts()
+    EndSession()
+    verify({ chf, gbp }, gbpRef, chfRef)
+    verify({ gbp, chf }, chfRef, gbpRef)
   end)
 
   test("preserves booked transactions and their FX data across repeat and renewed-consent refreshes", function()
@@ -337,7 +462,16 @@ context("Wise full import through MoneyMoney callbacks", function()
     check.are.equal(priorCount + 1, #requests)
     EndSession()
 
-    overrides.denyConsent = true
+    local previous = #requests
+    check.is_nil(initialize("refresh"))
+    check.are.equal(previous, #requests)
+    check.are.same(gbpResult, refreshed(mapped.GBP).transactions)
+    overrides.balanceAuthorizationRequired = true
+    EndSession()
+    check.is_nil(initialize("refresh"))
+    check.matches("requires renewed authorization", rejected(mapped.CHF))
+    EndSession()
+    overrides.balanceAuthorizationRequired = false
     newConsent = "renewed-consent"
     initializeWithConsent("refresh")
     check.are.same(chfResult, refreshed(mapped.CHF).transactions)
@@ -382,7 +516,7 @@ context("Wise full import through MoneyMoney callbacks", function()
     check.are.equal("replacement-consent", storage.getConnectionData(WISE_ID))
   end)
 
-  test("keeps other banks' IBAN filter and TAN methods after a Wise session", function()
+  test("uses shared discovery and preserves other banks' TAN methods after a Wise session", function()
     initializeWithConsent("new account")
     EndSession()
     local methods = GetTanMethods({ bic = "BYLADEM1001" })
@@ -390,7 +524,6 @@ context("Wise full import through MoneyMoney callbacks", function()
     check.is_true(#methods > 0)
     check.is_table(SupportsBank(ProtocolWebBanking, "YAXI DKB", false, false, true))
 
-    overrides.legacyBank = true
     local challenge = InitializeSession2(ProtocolWebBanking, "YAXI DKB", 1, {}, true, {}, "new account")
     check.is_table(challenge)
     check.are.equal("accounts/service", assert(requests[3]).endpoint)

@@ -173,11 +173,12 @@ end
 ---@param session YAXI.MoneyMoney.Session
 ---@param refreshFn fun(): YAXI.RoutexRefreshClient.Response
 ---@param interactiveFn fun(): YAXI.RoutexClient.OBResponse
+---@param interactiveHistory boolean?
 ---@return YAXI.RoutexClient.OBResponse? obResponse `nil` if the refresh client completed the call (see `Session:resultData`)
-local function tryRefresh(session, refreshFn, interactiveFn)
-  if not session:canRefresh() then
-    if session.connection.currencyAwareAccounts then
-      error("YAXI supplied no reusable consent. Authorize the bank access before refreshing.", 0)
+local function tryRefresh(session, refreshFn, interactiveFn, interactiveHistory)
+  if interactiveHistory or not session:canRefresh() then
+    if session.interactive == false then
+      error("Authorize this bank access with a manual refresh in MoneyMoney.", 0)
     end
     return interactiveFn()
   end
@@ -185,19 +186,12 @@ local function tryRefresh(session, refreshFn, interactiveFn)
   return nil
 end
 
----Call Accounts, renewing a currency-aware connection at most once at session setup.
+---List accounts, reusing consent for a refresh and establishing it during setup.
 ---@param session YAXI.MoneyMoney.Session
 ---@return YAXI.RoutexClient.OBResponse?
 function M.callAccounts(session)
-  local currencyAware = session.connection.currencyAwareAccounts
   local fields = util.values(AccountField)
-  ---@type YAXI.RoutexClient.AccountFilter?
-  local filter
-  if not currencyAware then
-    filter = { notEq = { AccountField.Iban, nil } }
-  end
-
-  if currencyAware and session:canRefresh() then
+  if session.sessionType == "refresh" and session:canRefresh() then
     local ticket = session.ticketGenerator:accounts(MM.uuid())
     prepareCall(session, Service.Accounts, ticket, session.refreshClient)
     local ok, response = pcall(session.refreshClient.accounts, session.refreshClient, {
@@ -210,17 +204,18 @@ function M.callAccounts(session)
       session:storeRefreshResponse(response)
       return nil
     end
-    local authorizationRequired = type(response) == "table"
-      and response.isInstanceOf
-      and (response:isInstanceOf(InterruptError) or response:isInstanceOf(UnauthorizedError))
-    if not authorizationRequired or not session.interactive then
+    if
+      not session.interactive
+      or type(response) ~= "table"
+      or not response.isInstanceOf
+      or not (response:isInstanceOf(InterruptError) or response:isInstanceOf(UnauthorizedError))
+    then
       error(response, 0)
     end
     session.credentials.connectionData = nil
+    storage.setConnectionData(session.connection.id, nil)
     session:resetInterruptState()
     session.savedSession = nil
-  elseif currencyAware and not session.interactive and session.sessionType ~= "new account" then
-    error("Authorize this bank access with a manual refresh in MoneyMoney.", 0)
   end
 
   local ticket = session.ticketGenerator:accounts(MM.uuid())
@@ -229,7 +224,6 @@ function M.callAccounts(session)
     credentials = session.credentials,
     ticket = ticket,
     fields = fields,
-    filter = filter,
     recurringConsents = true,
     session = session:routexSession(),
   })
@@ -302,7 +296,7 @@ function M.callTransactions(session, account, since)
       recurringConsents = true,
       session = session:routexSession(),
     })
-  end)
+  end, session.interactive and since > 0 and since < os.time() - 90 * 86400)
 end
 
 ---Call the `StandingOrders` service.

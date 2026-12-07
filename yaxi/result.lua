@@ -10,7 +10,6 @@ local balanceMapping = require("yaxi.mapping.balance")
 local base64 = require("routex-client.util.base64")
 local jwt = require("routex-client.jwt")
 local standingOrderMapping = require("yaxi.mapping.standing_order")
-local transactionMapping = require("yaxi.mapping.transaction")
 
 local M = {}
 
@@ -30,82 +29,49 @@ end
 
 local BALANCE_TYPES = { Booked = true, Available = true, Expected = true }
 
----@param catalog YAXI.MoneyMoney.AccountCatalog
----@param cache YAXI.MoneyMoney.Session.BalancesCache
----@param balancesData YAXI.RoutexClient.Result.Balances
-local function cacheReferencedBalances(catalog, cache, balancesData)
-  local seen = {}
-  for _, entry in ipairs(catalog.accounts) do
-    cache[entry.key] = false
-  end
-  for _, missing in ipairs(balancesData.missingAccounts or {}) do
-    local entry = accountReference.lookup(catalog, missing)
-    if entry then
-      seen[entry.key] = true
-    end
-  end
-  for _, payload in ipairs(balancesData.balances or {}) do
-    local reference = payload.account --[[@as YAXI.RoutexClient.AccountReference?]]
-    if reference then
-      local declaredCurrency = accountReference.currency(reference.currency)
-      local byCurrency = {}
-      for _, balance in ipairs(payload.balances or {}) do
-        local currency = accountReference.currency(balance.currency)
-        if currency and (not reference.currency or declaredCurrency == currency) then
-          byCurrency[currency] = byCurrency[currency] or {}
-          if BALANCE_TYPES[balance.balanceType] and tonumber(balance.amount) ~= nil then
-            table.insert(byCurrency[currency], balance)
-          end
-        end
-      end
-      for currency, balances in pairs(byCurrency) do
-        local entry = accountReference.lookup(catalog, {
-          iban = reference.iban,
-          number = reference.number,
-          currency = currency,
-        })
-        if entry then
-          cache[entry.key] = not seen[entry.key] and #balances > 0 and balanceMapping.pickBalance(balances) or false
-          seen[entry.key] = true
-        end
-      end
-    end
-  end
-end
-
----Cache balance results by account identity.
----The data crosses a JSON boundary, so nominally required fields may be absent.
+---Match a balance batch by reference and currency. False records an attempted miss.
 ---@param sess YAXI.MoneyMoney.Session
 ---@param balancesData YAXI.RoutexClient.Result.Balances?
 function M.cacheBalances(sess, balancesData)
   assert(balancesData, "No balances data")
-
-  sess.balancesCache = sess.balancesCache or {}
-  if sess.accountCatalog then
-    cacheReferencedBalances(sess.accountCatalog, sess.balancesCache, balancesData)
-    return
+  local catalog = assert(sess.accountCatalog)
+  local batch, seen = assert(sess.balanceRequests), {}
+  local function accept(reference, balances)
+    local entry = accountReference.lookup(catalog, reference)
+    if entry and batch[entry.key] ~= nil then
+      local value = not seen[entry.key] and balances and balanceMapping.pickBalance(balances)
+      if value then
+        value.currency = reference.currency
+      end
+      batch[entry.key], seen[entry.key] = value or false, true
+    end
   end
-
-  ---@type YAXI.RoutexClient.AccountReference[]?
-  local missingAccounts = balancesData.missingAccounts
-  if missingAccounts then
-    for _, missing in ipairs(missingAccounts) do
-      log:warn("Missing account in balances response: %s", missing.iban)
-      -- Negative marker: attempted but not delivered, so not re-fetched
-      if missing.iban then
-        sess.balancesCache[missing.iban] = false
+  for _, missing in ipairs(balancesData.missingAccounts or {}) do
+    accept(missing)
+  end
+  for _, payload in ipairs(balancesData.balances or {}) do
+    local reference = payload.account --[[@as YAXI.RoutexClient.AccountReference?]]
+    if reference then
+      local byCurrency = {}
+      for _, balance in ipairs(payload.balances or {}) do
+        local currency = accountReference.currency(balance.currency)
+        if reference.currency and accountReference.currency(reference.currency) ~= currency then
+          accept(reference)
+        elseif currency and BALANCE_TYPES[balance.balanceType] and tonumber(balance.amount) then
+          byCurrency[currency] = byCurrency[currency] or {}
+          table.insert(byCurrency[currency], balance)
+        end
+      end
+      for currency, balances in pairs(byCurrency) do
+        accept({ iban = reference.iban, number = reference.number, currency = currency }, balances)
       end
     end
   end
-  for _, payload in ipairs(balancesData.balances or {}) do
-    ---@type string?
-    local iban = payload.account and payload.account.iban
-    if iban then
-      sess.balancesCache[iban] = balanceMapping.pickBalance(payload.balances)
-    end
+  sess.balancesCache = sess.balancesCache or {}
+  for key, value in pairs(batch) do
+    sess.balancesCache[key] = value
   end
-
-  log:debug("Cached balances for %d account(s)", #(balancesData.balances or {}))
+  sess.balanceRequests = nil
 end
 
 ---Check equality of mapped rows with the same server transaction identifier.
@@ -127,42 +93,31 @@ end
 
 ---Store decoded transactions for a single account.
 ---@param sess YAXI.MoneyMoney.Session
----@param accountKey string
 ---@param yaxiTransactions YAXI.RoutexClient.Result.Transaction[]?
----@param currency string? Expected account currency for currency-aware connections.
-function M.cacheTransactions(sess, accountKey, yaxiTransactions, currency)
-  if currency then
-    assert(type(yaxiTransactions) == "table", "YAXI did not return a transaction list.")
-    local count = 0
-    for index in pairs(yaxiTransactions) do
-      assert(
-        math.type(index) == "integer" and index >= 1 and index <= #yaxiTransactions,
-        "YAXI returned an invalid transaction list."
-      )
-      count = count + 1
-    end
-    assert(count == #yaxiTransactions, "YAXI returned an incomplete transaction list.")
+function M.cacheTransactions(sess, yaxiTransactions)
+  local request = assert(sess.transactionRequest)
+  local currency = request.currency
+  assert(type(yaxiTransactions) == "table", "YAXI did not return a transaction list.")
+  local count = 0
+  for index in pairs(yaxiTransactions) do
+    assert(
+      math.type(index) == "integer" and index >= 1 and index <= #yaxiTransactions,
+      "YAXI returned an invalid transaction list."
+    )
+    count = count + 1
   end
+  assert(count == #yaxiTransactions, "YAXI returned an incomplete transaction list.")
 
   local transactions = {} ---@type MM.Transaction[]
   local byId = {} ---@type table<string, MM.Transaction[]>
   for _, tx in ipairs(yaxiTransactions or {}) do
-    if currency and tx.status ~= "Canceled" then
-      assert(
-        tx.amount and accountReference.currency(tx.amount.currency) == currency,
-        "YAXI returned a transaction in a different currency from this account."
-      )
-      assert(tonumber(tx.amount.amount), "YAXI returned a transaction without a valid amount.")
-      assert(
-        transactionMapping.safeDateToTimestamp(tx.bookingDate)
-          or transactionMapping.safeDateToTimestamp(tx.transactionDate)
-          or transactionMapping.safeDateToTimestamp(tx.valueDate),
-        "YAXI returned a transaction without a valid date."
-      )
-    end
     local mapped = sess.connection:mapTransaction(tx)
     if mapped then
-      local id = currency and mapped.transactionId
+      assert(
+        not currency or accountReference.currency(mapped.currency) == currency,
+        "YAXI returned a transaction in a different currency from this account."
+      )
+      local id = mapped.transactionId
       local duplicate = false
       if id and id ~= "" then
         local previous = byId[id] or {}
@@ -182,17 +137,12 @@ function M.cacheTransactions(sess, accountKey, yaxiTransactions, currency)
       end
     end
   end
-  if currency then
-    table.sort(transactions, function(a, b)
-      return a.bookingDate > b.bookingDate
-    end)
-  end
-
+  table.sort(transactions, function(a, b)
+    return a.bookingDate > b.bookingDate
+  end)
   sess.transactionsCache = sess.transactionsCache or {}
-  sess.transactionsCache[accountKey] = transactions
-  if not currency then
-    log:debug("Cached %d transactions for %s", #transactions, accountKey)
-  end
+  sess.transactionsCache[request.key] = { from = request.since, rows = transactions }
+  sess.transactionRequest = nil
 end
 
 ---Build the final `RefreshAccount` response from cached balances + transactions.
@@ -204,23 +154,11 @@ function M.buildRefreshResponse(sess, accountKey, paymentTypes)
   local balanceResult = sess.balancesCache and sess.balancesCache[accountKey]
   if not balanceResult then
     -- A fabricated zero balance would silently show the account as empty.
-    if sess.accountCatalog then
-      error("The bank did not provide an unambiguous balance for this account and currency.", 0)
-    end
-    error(string.format("The bank did not provide a balance for account %s.", accountKey), 0)
+    error("The bank did not provide an unambiguous balance for this account and currency.", 0)
   end
 
-  local transactions = sess.transactionsCache and sess.transactionsCache[accountKey] or {}
-
-  if not sess.accountCatalog then
-    log:debug(
-      "Refresh result for %s: balance=%.2f, pendingBalance=%s, transactions=%d",
-      accountKey,
-      balanceResult.balance,
-      balanceResult.pendingBalance and string.format("%.2f", balanceResult.pendingBalance) or "nil",
-      #transactions
-    )
-  end
+  local cached = sess.transactionsCache and sess.transactionsCache[accountKey]
+  local transactions = cached and cached.rows or {}
 
   ---@type MM.RefreshAccountResponse
   return {

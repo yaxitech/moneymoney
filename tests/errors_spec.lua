@@ -71,7 +71,7 @@ context("yaxi.errors", function()
       local conn = { id = "test-conn", service = "TestBank" }
       LocalStorage["test-conn"] = "stale-data"
       ---@diagnostic disable-next-line: missing-fields
-      local session = { connection = conn, activeService = nil, activeTicket = nil } --[[@as YAXI.MoneyMoney.Session]]
+      local session = { connection = conn, credentials = { connectionData = "stale-data" } } --[[@as YAXI.MoneyMoney.Session]]
 
       local err = setmetatable({}, UnauthorizedError)
       err.name = "UnauthorizedError"
@@ -79,6 +79,7 @@ context("yaxi.errors", function()
 
       errors.errorHandler(session, err)
       assert.is_nil(LocalStorage["test-conn"])
+      assert.is_nil(session.credentials.connectionData)
     end)
   end)
 

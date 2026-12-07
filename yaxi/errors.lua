@@ -44,7 +44,7 @@ function M.errorHandler(session, err)
   if yaxiErr:isInstanceOf(InterruptError) then
     if
       session
-      and session.connection.currencyAwareAccounts
+      and session.activeClient == session.refreshClient
       and (session.activeService == Service.Balances or session.activeService == Service.Transactions)
     then
       -- Accounts can remain accessible when a balance or transaction consent must be renewed.
@@ -101,9 +101,7 @@ function M.errorHandler(session, err)
     if session then
       log:debug("Clearing connectionData for %s due to %s", session.connection.service, yaxiErr.name)
       storage.setConnectionData(session.connection.id, nil)
-      if session.connection.currencyAwareAccounts then
-        session.credentials.connectionData = nil
-      end
+      session.credentials.connectionData = nil
     end
     return withTrace(userMessage or yaxiErr.message or "Authorization expired. Please try again.")
   end

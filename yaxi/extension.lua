@@ -15,7 +15,7 @@ local enum = require("yaxi.enum")
 local storage = require("yaxi.storage")
 local util = require("yaxi.util")
 
-local Phase = enum.Phase
+local Service = enum.Service
 local VopMode = enum.VopMode
 ---Maximum number of days that `RefreshAccount` may look back beyond the last
 ---successful refresh. If `since` is older than `lastRefresh - LAST_REFRESH_MAX_AGE_DAYS`,
@@ -83,10 +83,8 @@ local function register()
     for name, conn in pairs(Connection.registry) do
       if name ~= demoConnection.service or isDemoKey then
         serviceNames[#serviceNames + 1] = name
-        if conn:allowsPayments() then
-          for _, pt in ipairs(conn.paymentTypes) do
-            paymentTypeSet[pt] = true
-          end
+        for _, pt in ipairs(conn.paymentTypes) do
+          paymentTypeSet[pt] = true
         end
       end
     end
@@ -161,44 +159,89 @@ local function protected(fn, ...)
   return errors.protected(session, fn, ...)
 end
 
----Persist the current time for the account we actually refreshed.
----@param accountKey string
-local function recordLastRefresh(accountKey)
-  local byKey = storage.getLastRefresh()
-  byKey[accountKey] = os.time()
-  storage.setLastRefresh(byKey)
+---Load the saved list once, without an Accounts request on a normal refresh.
+---@param sess YAXI.MoneyMoney.Session
+---@return YAXI.MoneyMoney.AccountCatalog
+local function loadCatalog(sess)
+  if not sess.accountCatalog then
+    local rows, complete = storage.getProviderAccounts()
+    sess.providerAccounts, sess.completeAccountList = rows, complete
+    sess.accountCatalog = accountReference.catalog(rows)
+  end
+  return sess.accountCatalog
 end
 
----Clamp `since` to prevent overly broad date ranges on recurring refreshes.
 ---@param sess YAXI.MoneyMoney.Session
----@param accountKey string
+---@param account MM.Account
+---@return YAXI.MoneyMoney.ReferencedAccount?, string?
+local function resolveAccount(sess, account)
+  local catalog = loadCatalog(sess)
+  local entry, reason = accountReference.lookupMoneyMoney(catalog, account)
+  local iban, currency = accountReference.iban(account.iban), accountReference.currency(account.currency)
+  local rows = assert(sess.providerAccounts)
+  if entry and iban and currency and not entry.reference.currency then
+    -- The provider omitted currency, but this existing account has it.
+    for index, row in ipairs(rows) do
+      if row == entry.source then
+        local qualified = {} ---@type table<string, any>
+        for key, value in pairs(row) do
+          qualified[key] = value
+        end
+        qualified.currency = currency
+        rows[index] = qualified --[[@as YAXI.RoutexClient.Result.Account]]
+        break
+      end
+    end
+  elseif not entry and not sess.completeAccountList and iban and reason == accountReference.absent then
+    -- Older versions sometimes saved no list. Use the installed account's explicit IBAN
+    -- and currency without borrowing metadata from another currency.
+    rows[#rows + 1] = { iban = iban, currency = currency, capabilities = {} }
+  else
+    return entry, reason
+  end
+  sess.accountCatalog = accountReference.catalog(rows)
+  return accountReference.lookupMoneyMoney(sess.accountCatalog, account)
+end
+
+---@param sess YAXI.MoneyMoney.Session
+---@param entry YAXI.MoneyMoney.ReferencedAccount
 ---@param since MM.Timestamp?
----@return MM.Timestamp?
-local function clampSince(sess, accountKey, since)
-  if sess.accountCatalog and (not since or since == 0) then
+---@return MM.Timestamp
+local function clampSince(sess, entry, since)
+  if (not since or since == 0) and sess:canRefresh() then
     return os.time() - LAST_REFRESH_MAX_AGE_DAYS * 86400
   end
   if sess.sessionType ~= "refresh" or not since then
+    return since or 0
+  end
+  local history = storage.getLastRefresh()
+  local lastRefresh = history[entry.key]
+  local iban = accountReference.iban(entry.source.iban)
+  local catalog = assert(sess.accountCatalog)
+  for _, alias in ipairs({
+    { iban = iban, currency = entry.reference.currency },
+    { number = entry.source.number, currency = entry.reference.currency },
+  }) do
+    local key = accountReference.key(alias)
+    if key and history[key] and accountReference.lookup(catalog, alias) == entry then
+      lastRefresh = math.max(lastRefresh or 0, history[key])
+    end
+  end
+  if not lastRefresh and iban and accountReference.lookup(catalog, { iban = iban }) == entry then
+    for _, oldReference in ipairs(storage.getAccounts() or {}) do
+      if
+        accountReference.key(oldReference) == accountReference.key({ iban = iban, currency = entry.reference.currency })
+      then
+        lastRefresh = history[iban]
+        break
+      end
+    end
+  end
+  if not lastRefresh or since >= lastRefresh - LAST_REFRESH_MAX_AGE_DAYS * 86400 then
     return since
   end
-  local lastRefresh = storage.getLastRefresh()[accountKey] ---@type integer?
-  if not lastRefresh then
-    return since
-  end
-  local maxAgeSince = lastRefresh - LAST_REFRESH_MAX_AGE_DAYS * 86400
-  if since >= maxAgeSince then
-    return since
-  end
-  local clamped = os.time() - LAST_REFRESH_MAX_AGE_DAYS * 86400
-  log:info(
-    "Clamping account history from %s to %s (last refresh %s, max age %d days)",
-    os.date("%Y-%m-%d", since),
-    os.date("%Y-%m-%d", clamped),
-    os.date("%Y-%m-%d", lastRefresh),
-    LAST_REFRESH_MAX_AGE_DAYS
-  )
   MM.printStatus(string.format("Limiting transaction history to %d days.", LAST_REFRESH_MAX_AGE_DAYS))
-  return clamped
+  return os.time() - LAST_REFRESH_MAX_AGE_DAYS * 86400
 end
 
 ---Fetch balances for all accounts if not already cached. Returns a challenge on interrupt.
@@ -212,14 +255,18 @@ local function fetchBalances(sess, accountKey, reference, accountName)
   if sess.balancesCache and sess.balancesCache[accountKey] ~= nil then
     return nil
   end
-  local label = (sess.accountCatalog and reference.currency) or accountName or reference.currency or "account"
-  MM.printStatus(string.format("Fetching balances for %s…", label))
-  local accountRefs = sess.accountCatalog and sess.accountCatalog.references or storage.getAccounts() or { reference }
-  local obResponse = service.callBalances(sess, accountRefs)
+  MM.printStatus(string.format("Fetching balances for %s…", accountName or reference.currency or "account"))
+  local refs, batch = {}, {}
+  for _, entry in ipairs(assert(sess.accountCatalog).accounts) do
+    if not sess.balancesCache or sess.balancesCache[entry.key] == nil then
+      refs[#refs + 1], batch[entry.key] = entry.reference, false
+    end
+  end
+  sess.balanceRequests = batch
+  local obResponse = service.callBalances(sess, refs)
   if obResponse then
     local challenge = interrupt.mapToChallenge(sess, obResponse)
     if challenge then
-      sess.phase = Phase.Balances
       return challenge
     end
   end
@@ -235,27 +282,26 @@ end
 ---@param accountName string?
 ---@return MM.SessionChallenge?
 local function fetchTransactions(sess, accountKey, reference, since, accountName)
-  if sess.transactionsCache and sess.transactionsCache[accountKey] then
-    local cachedSince = sess.transactionSince and sess.transactionSince[accountKey]
-    if not sess.accountCatalog or (cachedSince and cachedSince <= since) then
-      return nil
-    end
+  local balance = sess.balancesCache and sess.balancesCache[accountKey]
+  if not balance then
+    error("The bank did not provide an unambiguous balance for this account and currency.", 0)
   end
-  local label = (sess.accountCatalog and reference.currency) or accountName or reference.currency or "account"
-  MM.printStatus(string.format("Fetching transactions for %s…", label))
-  local obResponse = service.callTransactions(sess, reference, since)
+  local cached = sess.transactionsCache and sess.transactionsCache[accountKey]
+  if cached and cached.from <= since then
+    return nil
+  end
+  MM.printStatus(string.format("Fetching transactions for %s…", accountName or reference.currency or "account"))
+  local currency = reference.currency or balance.currency
+  sess.transactionRequest = { key = accountKey, currency = currency, since = since }
+  local obResponse =
+    service.callTransactions(sess, { iban = reference.iban, number = reference.number, currency = currency }, since)
   if obResponse then
     local challenge = interrupt.mapToChallenge(sess, obResponse)
     if challenge then
-      sess.phase = Phase.Transactions
       return challenge
     end
   end
-  result.cacheTransactions(sess, accountKey, sess:resultData(), sess.accountCatalog and reference.currency)
-  if sess.accountCatalog then
-    sess.transactionSince = sess.transactionSince or {}
-    sess.transactionSince[accountKey] = since
-  end
+  result.cacheTransactions(sess, sess:resultData())
   return nil
 end
 
@@ -266,7 +312,9 @@ end
 ---@return MM.RefreshAccountResponse
 local function finishRefresh(sess, accountKey, paymentTypes)
   local response = result.buildRefreshResponse(sess, accountKey, paymentTypes)
-  recordLastRefresh(accountKey)
+  local lastRefresh = storage.getLastRefresh()
+  lastRefresh[accountKey] = os.time()
+  storage.setLastRefresh(lastRefresh)
   return response
 end
 
@@ -281,12 +329,12 @@ local function finishAccounts(sess, response)
       return challenge
     end
   end
-  if sess.connection.currencyAwareAccounts then
-    local accounts = sess:resultData()
-    assert(type(accounts) == "table", "YAXI did not return an account list.")
-    local catalog = accountReference.catalog(accounts, storage.getPreferredAccountReferences())
-    sess.accountCatalog = catalog
-    storage.rememberAccountReferences(catalog)
+  local accounts = sess:resultData()
+  assert(type(accounts) == "table", "YAXI did not return an account list.")
+  local catalog = accountReference.catalog(accounts)
+  sess.providerAccounts, sess.accountCatalog, sess.completeAccountList = accounts, catalog, true
+  if sess.sessionType == "refresh" then
+    storage.setProviderAccounts(accounts)
   end
   return nil
 end
@@ -347,15 +395,27 @@ function YAXI.InitializeSession2(protocol, bankCode, step, credentials, interact
       sess.sessionType = sessionType
       sess.interactive = interactive
       sess:setCredentials(credentials --[[@as MM.LoginCredentials]])
-      if sessionType == "new account" or (bank.currencyAwareAccounts and sessionType == "refresh") then
+      local needsAccounts = sessionType == "new account"
+      local hasConsent = sess:canRefresh()
+      if needsAccounts then
+        local priorRows = storage.getProviderAccounts()
+        sess.rediscovery = #priorRows > 0 or hasConsent
+      elseif sessionType == "refresh" then
+        loadCatalog(sess)
+        if sess.completeAccountList then
+          needsAccounts = interactive and not hasConsent
+        elseif storage.hasLegacyAccountKeys() then
+          needsAccounts = interactive or hasConsent
+        else
+          needsAccounts = hasConsent and #assert(sess.providerAccounts) == 0
+        end
+      end
+      if needsAccounts then
         MM.printStatus("Fetching accounts…")
         return finishAccounts(sess, service.callAccounts(sess))
       end
-    elseif sessionType == "new account" or (conn and conn.currencyAwareAccounts and sessionType == "refresh") then
-      assert(session, "No active session")
-      if session.connection.currencyAwareAccounts then
-        assert(session.connection == conn, "No active session for this connection")
-      end
+    elseif session and session.activeService == Service.Accounts and (session.dialog or session.redirect) then
+      assert(session.connection == conn, "No active session for this connection")
       local obResponse = service.respondToInterrupt(session, credentials --[[@as MM.TanCredentials|MM.TanMethod[] ]])
       return finishAccounts(session, obResponse)
     end
@@ -366,58 +426,18 @@ end
 function YAXI.ListAccounts(knownAccounts)
   logCall("ListAccounts", "knownAccounts", knownAccounts)
   return protected(function()
-    if session and session.accountCatalog then
-      local catalog = session.accountCatalog
-      local accounts = {}
-      if catalog.ambiguous > 0 then
-        MM.printStatus(
-          "Some accounts could not be listed because YAXI provided no unique identifier for their currency."
-        )
-      end
-      if catalog.terminated > 0 then
-        MM.printStatus("Accounts explicitly marked terminated by YAXI were excluded.")
-      end
-      for _, entry in ipairs(catalog.accounts) do
-        accounts[#accounts + 1] = accountMapping.mapReferencedAccount(entry, session.connection)
-      end
-      if #accounts == 0 then
-        return "YAXI did not provide any open accounts with an unambiguous identifier and currency."
-      end
-      return accounts
-    end
-    if not session or not session.result then
+    if not session or not session.completeAccountList then
       return "The session initialization did not produce a valid list of accounts"
     end
-
-    local yaxiAccounts = session:resultData()
-    ---@type MM.Account[]
-    local accounts = {}
-    ---@type YAXI.RoutexClient.AccountReference[]
-    local accountRefs = {}
-    ---@type table<string, YAXI.RoutexClient.Result.Account>
-    local yaxiAccountsByIban = {}
-
-    for _, yaxiAccount in ipairs(yaxiAccounts or {}) do
-      local ok, mapped = pcall(session.connection.mapAccount, session.connection, yaxiAccount)
-      if ok and mapped then
-        table.insert(accounts, mapped)
-        if mapped.iban then
-          table.insert(accountRefs, {
-            iban = mapped.iban,
-            currency = mapped.currency,
-          })
-          yaxiAccountsByIban[mapped.iban] = yaxiAccount
-        end
-      else
-        log:warn("Failed to map account: %s", tostring(mapped))
-      end
+    if session.rediscovery and not session.existingAccounts then
+      return "MoneyMoney did not supply the existing accounts for rediscovery. Their identities could not be verified."
     end
-    log:debug("Mapped %d accounts", #accounts)
-
-    -- Persist YAXI account data for MapAccount and bulk balance fetching
-    storage.setAccounts(accountRefs)
-    storage.setAccountsData(yaxiAccountsByIban)
-
+    local catalog = assert(session.accountCatalog)
+    if catalog.ambiguous > 0 then
+      MM.printStatus("Some accounts have no unambiguous identifier in the YAXI account list.")
+    end
+    local accounts = accountMapping.discover(catalog, session.existingAccounts or {}, session.connection)
+    storage.setProviderAccounts(assert(session.providerAccounts))
     return accounts
   end)
 end
@@ -439,29 +459,24 @@ function YAXI.RefreshAccount(account, since, isKnownTransactionId, step, credent
   )
   return protected(function()
     assert(session, "No active session")
-    local accountKey, reference, accountData
-    if session.connection.currencyAwareAccounts then
-      local catalog = assert(session.accountCatalog, "A current YAXI account list is required.")
-      local entry, reason = accountReference.lookupMoneyMoney(catalog, account)
-      if not entry then
-        return reason
-      end
-      accountKey, reference, accountData = entry.key, entry.reference, entry.source
-    else
-      accountKey = assert(account.iban, "Account has no IBAN")
-      reference = { iban = accountKey, currency = account.currency }
-      accountData = storage.getAccountsData()[accountKey]
+    local entry, reason = resolveAccount(session, account)
+    if not entry then
+      return reason
     end
-    since = clampSince(session, accountKey, since)
-    local paymentTypes = accountMapping.derivePaymentTypes(accountData, session.connection)
+    local accountKey, reference = entry.key, entry.reference
+    since = clampSince(session, entry, since)
+    local paymentTypes = reference.number and {} or accountMapping.derivePaymentTypes(entry.source, session.connection)
 
     if step == 1 or not step then
+      session.balanceRequests, session.transactionRequest = nil, nil
+      session.refreshKey = accountKey
       local challenge = fetchBalances(session, accountKey, reference, account.name)
         or fetchTransactions(session, accountKey, reference, since or 0, account.name)
       return challenge or finishRefresh(session, accountKey, paymentTypes)
     end
 
-    -- step > 1: respond to interrupt
+    -- A response to a challenge belongs to the original account and requested range.
+    assert(session.refreshKey == accountKey, "The refresh challenge belongs to another account.")
     local obResponse = service.respondToInterrupt(session, credentials --[[@as MM.TanCredentials|MM.TanMethod[] ]])
     local challenge = interrupt.mapToChallenge(session, obResponse)
     if challenge then
@@ -469,10 +484,10 @@ function YAXI.RefreshAccount(account, since, isKnownTransactionId, step, credent
     end
 
     -- Cache the completed phase's result
-    if session.phase == Phase.Balances then
+    if session.balanceRequests then
       result.cacheBalances(session, session:resultData())
-    elseif session.phase == Phase.Transactions then
-      result.cacheTransactions(session, accountKey, session:resultData(), session.accountCatalog and reference.currency)
+    elseif session.transactionRequest then
+      result.cacheTransactions(session, session:resultData())
     end
 
     -- Continue with remaining phases
@@ -491,9 +506,23 @@ function YAXI.FetchScheduledPayments(account)
     if not session.connection.standingOrders or not session.credentials.connectionData then
       return nil
     end
-    local iban = assert(account.iban, "Account has no IBAN")
+    local entry = resolveAccount(session, account)
+    if not entry then
+      return nil
+    end
+    local iban = accountReference.iban(entry.source.iban)
+    if
+      not iban
+      or accountReference.lookup(assert(session.accountCatalog), {
+          iban = iban,
+          currency = entry.reference.currency,
+        })
+        ~= entry
+    then
+      return nil
+    end
 
-    local obResponse = service.callStandingOrders(session, iban, account.currency)
+    local obResponse = service.callStandingOrders(session, iban, entry.reference.currency)
     if not obResponse then
       return nil
     end
@@ -536,6 +565,11 @@ function YAXI.SubmitPayment(step, account, payment, tanMethod, credentials)
   return protected(function()
     assert(session, "No active session")
 
+    local entry = accountReference.lookupMoneyMoney(loadCatalog(session), account)
+    if entry and entry.reference.number then
+      return PAYMENTS_DISABLED
+    end
+
     if step == 1 then
       session:resetInterruptState()
 
@@ -577,23 +611,16 @@ function YAXI.SubmitPayment(step, account, payment, tanMethod, credentials)
 end
 
 function YAXI.MapAccount(account)
-  -- Keep the original persistent MoneyMoney fields when updating an existing account.
-  if session and session.connection.currencyAwareAccounts then
-    return account
-  end
-  logCall("MapAccount", "account", account)
   return protected(function()
     if not session then
       return nil
     end
-
-    -- Re-map from stored YAXI account data if available
-    local iban = account.iban
-    local yaxiAccount = iban and storage.getAccountsData()[iban]
-    if yaxiAccount then
-      return session.connection:mapAccount(yaxiAccount)
+    session.existingAccounts = session.existingAccounts or {}
+    table.insert(session.existingAccounts, account)
+    local entry = accountReference.lookupMoneyMoney(loadCatalog(session), account)
+    if entry then
+      return accountMapping.updateAccount(account, session.connection:mapAccount(entry.source))
     end
-
     return nil
   end)
 end

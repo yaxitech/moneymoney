@@ -26,11 +26,11 @@ local YAXI_API_URL = "https://api.yaxi.tech"
 
 ---@class YAXI.MoneyMoney.Session.BalanceEntry
 ---@field balance number Primary balance amount
+---@field currency string? Currency from the matched balance entries
 ---@field pendingBalance number? Pending balance amount
 
 ---`false` marks an account the bank's balances response did not deliver.
 ---@alias YAXI.MoneyMoney.Session.BalancesCache table<string, YAXI.MoneyMoney.Session.BalanceEntry|false>
----@alias YAXI.MoneyMoney.Session.TransactionsCache table<string, MM.Transaction[]>
 
 ---@class YAXI.MoneyMoney.Session
 ---@field apiKeySecret string Base64-encoded API key secret for JWT verification
@@ -49,11 +49,16 @@ local YAXI_API_URL = "https://api.yaxi.tech"
 ---@field activeTicket string? YAXI ticket JWT for the current service call
 ---@field activeService YAXI.RoutexClient.Service? Current service name
 ---@field activeClient YAXI.RoutexClient.Core? Client that issued the current service call (used to fetch its trace on error)
----@field phase YAXI.MoneyMoney.Session.Phase? Multi-phase tracking for `RefreshAccount`
----@field accountCatalog YAXI.MoneyMoney.AccountCatalog? Current consented account list for currency-aware connections.
+---@field accountCatalog YAXI.MoneyMoney.AccountCatalog? Provider accounts indexed for the current bank access.
 ---@field balancesCache YAXI.MoneyMoney.Session.BalancesCache? Decoded balances keyed by account identity
----@field transactionsCache YAXI.MoneyMoney.Session.TransactionsCache? Decoded transactions keyed by account identity
----@field transactionSince table<string, integer>? Start dates of cached currency-account transaction ranges.
+---@field transactionsCache table<string, { from: integer, rows: MM.Transaction[] }>? Decoded transactions keyed by account identity
+---@field providerAccounts YAXI.RoutexClient.Result.Account[]?
+---@field completeAccountList boolean?
+---@field rediscovery boolean? Whether setup already had saved data for this bank access.
+---@field existingAccounts MM.Account[]? Accounts supplied by MoneyMoney before rediscovery.
+---@field balanceRequests YAXI.MoneyMoney.Session.BalancesCache?
+---@field transactionRequest { key: string, currency: string?, since: integer }?
+---@field refreshKey string?
 ---@field sessionType MM.SessionType? MoneyMoney session type (e.g. `"refresh"`, `"new account"`)
 ---@field pendingVopWarning boolean? Set while a synthetic VoP warning is awaiting user confirmation in `SubmitPayment`
 local Session = {}
@@ -148,13 +153,11 @@ function Session:resultData()
   return self._resultData
 end
 
----Whether the non-interactive `RoutexRefreshClient` should serve this session's read
----calls: currency-aware connections reuse the consent established in Accounts.
----Other connections use the refresh client only during non-interactive sessions.
+---Whether reads can use the reusable consent carried by the refresh client.
 ---@return boolean
 function Session:canRefresh()
   local data = self.credentials.connectionData
-  return data ~= nil and data ~= "" and (self.connection.currencyAwareAccounts == true or not self.interactive)
+  return data ~= nil and data ~= ""
 end
 
 ---Companion to `storeResponse` for `RoutexRefreshClient` responses, which

@@ -15,13 +15,6 @@ M.Service = {
   Transfer = "transfer",
 }
 
----Multi-phase tracking values for `session.phase` during `RefreshAccount`.
----@enum YAXI.MoneyMoney.Session.Phase
-M.Phase = {
-  Balances = "balances",
-  Transactions = "transactions",
-}
-
 ---Verification of Payee (VoP) mode.
 ---@enum YAXI.MoneyMoney.VopMode
 M.VopMode = {
@@ -35,7 +28,6 @@ M.VopMode = {
 M.StorageKey = {
   Accounts = "yaxi-accounts",
   AccountsData = "yaxi-accounts-data",
-  PreferredAccountReferences = "yaxi-preferred-account-references",
   TanMethods = "yaxi-tan-methods",
   Usage = "yaxi-usage",
   LastRefresh = "yaxi-last-refresh",

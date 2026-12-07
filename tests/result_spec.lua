@@ -9,6 +9,7 @@ local fixtures = require("tests.fixtures")
 local result = require("yaxi.result")
 
 local Session = require("yaxi.session")
+local accountReference = require("yaxi.account_reference")
 local base64 = require("routex-client.util.base64")
 local jwt = require("routex-client.jwt")
 
@@ -16,6 +17,9 @@ local FAKE_TEST_KEY_SECRET = "YAXI"
 local TEST_KEY_BINARY = base64.decode(FAKE_TEST_KEY_SECRET) or error("Failed to decode key")
 
 local DEMO_IBAN = fixtures.DEMO_IBAN
+local DEMO_KEY = "iban:EUR:" .. DEMO_IBAN
+local OTHER_IBAN = "DE89370400440532013000"
+local OTHER_KEY = "iban:EUR:" .. OTHER_IBAN
 
 ---Encode a YAXI-style result JWT with the given data payload.
 ---@param data any
@@ -50,6 +54,12 @@ local function mockSession()
   sess.balancesCache = nil
   sess.transactionsCache = nil
   sess.result = nil
+  sess.accountCatalog = accountReference.catalog({
+    { iban = DEMO_IBAN, currency = "EUR" },
+    { iban = OTHER_IBAN, currency = "EUR" },
+  })
+  sess.balanceRequests = { [DEMO_KEY] = false, [OTHER_KEY] = false }
+  sess.transactionRequest = { key = DEMO_KEY, since = 0 }
   return sess
 end
 
@@ -97,12 +107,12 @@ context("yaxi.result", function()
       result.cacheBalances(sess, sess:resultData())
 
       assert.is_not_nil(sess.balancesCache)
-      local cached = sess.balancesCache[DEMO_IBAN]
+      local cached = sess.balancesCache[DEMO_KEY]
       assert.is_not_nil(cached)
       assert.are_equal(12500.00, cached.balance)
       assert.are_equal(-500.00, cached.pendingBalance)
       -- Missing accounts get a negative marker so they are not re-fetched
-      assert.is_false(sess.balancesCache["DE89370400440532013000"])
+      assert.is_false(sess.balancesCache[OTHER_KEY])
     end)
 
     test("handles multiple accounts", function()
@@ -124,8 +134,8 @@ context("yaxi.result", function()
 
       result.cacheBalances(sess, sess:resultData())
 
-      assert.are_equal(12458.31, sess.balancesCache[DEMO_IBAN].balance)
-      assert.are_equal(5000.00, sess.balancesCache["DE89370400440532013000"].balance)
+      assert.are_equal(12458.31, sess.balancesCache[DEMO_KEY].balance)
+      assert.are_equal(5000.00, sess.balancesCache[OTHER_KEY].balance)
     end)
   end)
 
@@ -135,21 +145,20 @@ context("yaxi.result", function()
       local sess = mockSession()
       sess.result = mockResult(token)
 
-      result.cacheTransactions(sess, DEMO_IBAN, sess:resultData())
+      result.cacheTransactions(sess, sess:resultData())
 
       assert.is_not_nil(sess.transactionsCache)
-      local cached = sess.transactionsCache[DEMO_IBAN]
+      local cached = sess.transactionsCache[DEMO_KEY].rows
       assert.are_equal(2, #cached)
 
-      -- Salary (credit)
-      assert.are_equal(3656.58, cached[1].amount)
-      assert.are_equal("DATEV eG", cached[1].name)
-      assert.is_true(cached[1].booked)
-
-      -- Direct debit
-      assert.are_equal(-5.99, cached[2].amount)
-      assert.are_equal("PayPal Europe S.a.r.l. et Cie S.C.A", cached[2].name)
-      assert.are_equal("P6PYPY6Y5N2YU", cached[2].mandateReference)
+      local salary = cached[1].amount > 0 and cached[1] or cached[2]
+      local debit = cached[1].amount < 0 and cached[1] or cached[2]
+      assert.are_equal(3656.58, salary.amount)
+      assert.are_equal("DATEV eG", salary.name)
+      assert.is_true(salary.booked)
+      assert.are_equal(-5.99, debit.amount)
+      assert.are_equal("PayPal Europe S.a.r.l. et Cie S.C.A", debit.name)
+      assert.are_equal("P6PYPY6Y5N2YU", debit.mandateReference)
     end)
 
     test("filters out unmappable transactions", function()
@@ -161,9 +170,9 @@ context("yaxi.result", function()
       local sess = mockSession()
       sess.result = mockResult(token)
 
-      result.cacheTransactions(sess, DEMO_IBAN, sess:resultData())
+      result.cacheTransactions(sess, sess:resultData())
 
-      assert.are_equal(1, #sess.transactionsCache[DEMO_IBAN])
+      assert.are_equal(1, #sess.transactionsCache[DEMO_KEY].rows)
     end)
   end)
 
@@ -171,16 +180,16 @@ context("yaxi.result", function()
     test("assembles balance, transactions, and paymentTypes", function()
       local sess = mockSession()
       sess.balancesCache = {
-        [DEMO_IBAN] = { balance = 12458.31, pendingBalance = 12000.00 },
+        [DEMO_KEY] = { balance = 12458.31, pendingBalance = 12000.00 },
       }
       sess.transactionsCache = {
-        [DEMO_IBAN] = {
-          { amount = 3656.58, bookingDate = 0 },
-          { amount = -5.99, bookingDate = 0 },
+        [DEMO_KEY] = {
+          from = 0,
+          rows = { { amount = 3656.58, bookingDate = 0 }, { amount = -5.99, bookingDate = 0 } },
         },
       }
 
-      local response = result.buildRefreshResponse(sess, DEMO_IBAN, { PaymentTypeTransfer })
+      local response = result.buildRefreshResponse(sess, DEMO_KEY, { PaymentTypeTransfer })
 
       assert.are_equal(12458.31, response.balance)
       assert.are_equal(12000.00, response.pendingBalance)
@@ -191,20 +200,20 @@ context("yaxi.result", function()
     test("errors when the bank delivered no balance", function()
       local sess = mockSession()
       sess.balancesCache = {}
-      sess.transactionsCache = { [DEMO_IBAN] = {} }
+      sess.transactionsCache = { [DEMO_KEY] = { from = 0, rows = {} } }
 
-      local ok, err = pcall(result.buildRefreshResponse, sess, DEMO_IBAN)
+      local ok, err = pcall(result.buildRefreshResponse, sess, DEMO_KEY)
 
       assert.is_false(ok)
-      assert.are_equal("The bank did not provide a balance for account " .. DEMO_IBAN .. ".", err)
+      assert.are_equal("The bank did not provide an unambiguous balance for this account and currency.", err)
     end)
 
     test("defaults to empty transactions when no cache", function()
       local sess = mockSession()
-      sess.balancesCache = { [DEMO_IBAN] = { balance = 12458.31 } }
+      sess.balancesCache = { [DEMO_KEY] = { balance = 12458.31 } }
       sess.transactionsCache = nil
 
-      local response = result.buildRefreshResponse(sess, DEMO_IBAN)
+      local response = result.buildRefreshResponse(sess, DEMO_KEY)
 
       assert.are_same({}, response.transactions)
     end)

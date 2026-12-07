@@ -13,6 +13,7 @@ local service = require("yaxi.service")
 local StorageKey = enum.StorageKey
 
 local TEST_IBAN = "DE02120300000000202051"
+local TEST_KEY = "iban:EUR:" .. TEST_IBAN
 local CONNECTION_PAYMENT_TYPES = { PaymentTypeTransfer, PaymentTypeInstantTransfer }
 
 local extension = require("yaxi.extension")
@@ -35,7 +36,7 @@ local function initWithMockSession()
     sess.connection = conn
     sess.connection.paymentTypes = CONNECTION_PAYMENT_TYPES
     sess.credentials = { connectionId = "mock" }
-    sess.balancesCache = { [TEST_IBAN] = { balance = 0 } }
+    sess.balancesCache = { [TEST_KEY] = { balance = 0 } }
     return sess
   end
   InitializeSession2(ProtocolWebBanking, "YAXI Demo", 1, { "", "" }, true, {}, "refresh")

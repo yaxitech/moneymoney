@@ -12,35 +12,48 @@ function M.getAccounts()
   return LocalStorage[StorageKey.Accounts]
 end
 
----@param refs YAXI.RoutexClient.AccountReference[]
-function M.setAccounts(refs)
-  LocalStorage[StorageKey.Accounts] = refs
-end
-
----YAXI account data by IBAN.
----@return table<string, YAXI.RoutexClient.Result.Account>
-function M.getAccountsData()
-  return LocalStorage[StorageKey.AccountsData] or {}
-end
-
----@param byIban table<string, YAXI.RoutexClient.Result.Account>
-function M.setAccountsData(byIban)
-  LocalStorage[StorageKey.AccountsData] = byIban
-end
-
----References previously chosen for this bank access. Keep aliases stable across consent renewal.
----@return table<string, true>
-function M.getPreferredAccountReferences()
-  return LocalStorage[StorageKey.PreferredAccountReferences] or {}
-end
-
----@param catalog YAXI.MoneyMoney.AccountCatalog
-function M.rememberAccountReferences(catalog)
-  local preferred = M.getPreferredAccountReferences()
-  for _, entry in ipairs(catalog.accounts) do
-    preferred[entry.key] = true
+---Read the provider snapshot or reconstruct compatible rows from the former IBAN index.
+---@return YAXI.RoutexClient.Result.Account[], boolean
+function M.getProviderAccounts()
+  local stored = LocalStorage[StorageKey.AccountsData] or {}
+  if stored.rows then
+    return { table.unpack(stored.rows) }, true
   end
-  LocalStorage[StorageKey.PreferredAccountReferences] = preferred
+  local rows, seen = {}, {}
+  local function add(data, ref)
+    local row = {}
+    for key, value in pairs(data) do
+      row[key] = value
+    end
+    row.iban, row.currency = ref.iban, ref.currency
+    row.number = ref.number or row.number
+    rows[#rows + 1] = row
+  end
+  for _, ref in ipairs(M.getAccounts() or {}) do
+    local data = ref.iban and stored[ref.iban]
+    -- The old IBAN slot may contain metadata belonging to a sibling currency.
+    add(data and data.currency == ref.currency and data or {}, ref)
+    if ref.iban then
+      seen[ref.iban] = true
+    end
+  end
+  for iban, data in pairs(stored) do
+    if not seen[iban] then
+      add(data, { iban = iban, currency = data.currency })
+    end
+  end
+  return rows, false
+end
+
+---The previous multi-currency implementation stored keys without the corresponding rows.
+---@return boolean
+function M.hasLegacyAccountKeys()
+  return LocalStorage["yaxi-preferred-account-references"] ~= nil
+end
+
+---@param rows YAXI.RoutexClient.Result.Account[]
+function M.setProviderAccounts(rows)
+  LocalStorage[StorageKey.AccountsData] = { rows = rows }
 end
 
 ---Discovered TAN method `hbciMethod` codes by connection ID.
@@ -79,7 +92,8 @@ end
 ---@param connectionId string
 ---@return binary?
 function M.getConnectionData(connectionId)
-  return LocalStorage[connectionId]
+  local data = LocalStorage[connectionId]
+  return type(data) == "string" and data or nil
 end
 
 ---@param connectionId string

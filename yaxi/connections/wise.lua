@@ -7,6 +7,4 @@ return {
   url = "https://wise.com",
   paymentTypes = {},
   standingOrders = false,
-  readOnly = true,
-  currencyAwareAccounts = true,
 }
