@@ -15,11 +15,10 @@ extension.setup({
 })
 
 -- Minimize API requests to stay within rate limits (150 req/60s):
--- reuse one client per kind (single key settlement) and cache info() per connection.
+-- reuse one client (single key settlement) and cache info() per connection.
 do
   local rc = require("routex-client")
   local RoutexClient = rc.RoutexClient
-  local RoutexRefreshClient = require("routex-client.refresh").RoutexRefreshClient
   local MMHttpClient = require("yaxi.mm.http").MMHttpClient
   local manifest = require("yaxi.manifest")
 
@@ -28,12 +27,6 @@ do
 
   RoutexClient.new = function()
     return sharedClient
-  end
-
-  local sharedRefreshClient = RoutexRefreshClient:new("https://api.yaxi.tech", MMHttpClient:new(manifest.version))
-
-  RoutexRefreshClient.new = function()
-    return sharedRefreshClient
   end
 
   local origInfo = RoutexClient.info

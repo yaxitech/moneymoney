@@ -213,13 +213,10 @@ local function fetchBalances(sess, iban, currency, accountName)
       currency = currency,
     },
   }
-  local obResponse = service.callBalances(sess, accountRefs)
-  if obResponse then
-    local challenge = interrupt.mapToChallenge(sess, obResponse)
-    if challenge then
-      sess.phase = Phase.Balances
-      return challenge
-    end
+  local challenge = interrupt.mapToChallenge(sess, service.callBalances(sess, accountRefs))
+  if challenge then
+    sess.phase = Phase.Balances
+    return challenge
   end
   result.cacheBalances(sess, sess:resultData())
   return nil
@@ -237,13 +234,10 @@ local function fetchTransactions(sess, iban, currency, since, accountName)
     return nil
   end
   MM.printStatus(string.format("Fetching transactions for %s…", accountName or iban))
-  local obResponse = service.callTransactions(sess, iban, currency, since)
-  if obResponse then
-    local challenge = interrupt.mapToChallenge(sess, obResponse)
-    if challenge then
-      sess.phase = Phase.Transactions
-      return challenge
-    end
+  local challenge = interrupt.mapToChallenge(sess, service.callTransactions(sess, iban, currency, since))
+  if challenge then
+    sess.phase = Phase.Transactions
+    return challenge
   end
   result.cacheTransactions(sess, iban, sess:resultData())
   return nil

@@ -13,9 +13,6 @@ local Result = rc.Result
 local Dialog = rc.Dialog
 local Redirect = rc.Redirect
 local RedirectHandle = rc.RedirectHandle
-local refresh = require("routex-client.refresh")
-local RoutexRefreshClient = refresh.RoutexRefreshClient
-local UserInSession = refresh.UserInSession
 
 local TicketGenerator = require("yaxi.ticket").Generator
 local MMHttpClient = require("yaxi.mm.http").MMHttpClient
@@ -35,8 +32,7 @@ local YAXI_API_URL = "https://api.yaxi.tech"
 ---@class YAXI.MoneyMoney.Session
 ---@field apiKeySecret string Base64-encoded API key secret for JWT verification
 ---@field connection YAXI.MoneyMoney.Connection The bank connection this session operates on
----@field client YAXI.RoutexClient.RoutexClient `RoutexClient` instance for interactive API calls
----@field refreshClient YAXI.RoutexRefreshClient `RoutexRefreshClient` instance for non-interactive API calls
+---@field client YAXI.RoutexClient.RoutexClient `RoutexClient` instance for all API calls
 ---@field interactive boolean? Whether MoneyMoney may prompt the user (from `InitializeSession2`)
 ---@field ticketGenerator YAXI.MoneyMoney.Ticket.Generator Generates signed YAXI service tickets
 ---@field credentials YAXI.RoutexClient.Credentials Credentials passed to each service call
@@ -48,7 +44,6 @@ local YAXI_API_URL = "https://api.yaxi.tech"
 ---@field savedSession binary? Latest routex session token seen during this MoneyMoney session (for reuse across service calls)
 ---@field activeTicket string? YAXI ticket JWT for the current service call
 ---@field activeService YAXI.RoutexClient.Service? Current service name
----@field activeClient YAXI.RoutexClient.Core? Client that issued the current service call (used to fetch its trace on error)
 ---@field phase YAXI.MoneyMoney.Session.Phase? Multi-phase tracking for `RefreshAccount`
 ---@field balancesCache YAXI.MoneyMoney.Session.BalancesCache? Decoded balances keyed by IBAN
 ---@field transactionsCache YAXI.MoneyMoney.Session.TransactionsCache? Decoded transactions keyed by IBAN
@@ -71,13 +66,8 @@ function Session:new(connection, apiKeyId, apiKeySecret, version)
 
   obj.apiKeySecret = apiKeySecret
   obj.connection = connection
-  local httpClient = MMHttpClient:new(version)
-  obj.client = RoutexClient:new(YAXI_API_URL, httpClient)
+  obj.client = RoutexClient:new(YAXI_API_URL, MMHttpClient:new(version))
   obj.client:setRedirectUri("https://service.moneymoney-app.com/1/redirect")
-  obj.refreshClient = RoutexRefreshClient:new(YAXI_API_URL, httpClient)
-  -- Signal the user's own connection as in-session so YAXI forwards its source IP to the
-  -- bank, lifting the bank's limit on requests without a user in session.
-  obj.refreshClient:setUserInSession(UserInSession.OnThisConnection)
   obj.ticketGenerator = TicketGenerator:new(apiKeyId, apiKeySecret)
 
   local connectionData = storage.getConnectionData(connection.id)
@@ -146,28 +136,13 @@ function Session:resultData()
   return self._resultData
 end
 
----Whether the non-interactive `RoutexRefreshClient` should serve this session's read
----calls: a non-interactive session carrying `connectionData` from a prior interactive
----flow. Interactive sessions always use the interactive `RoutexClient`.
+---Whether this session's read calls (balances, transactions) should pass only the
+---stored `connectionData` instead of the login credentials: a non-interactive session
+---carrying `connectionData` from a prior interactive flow. YAXI then never starts an
+---interactive step but fails with `InterruptError` if the bank requires one.
 ---@return boolean
-function Session:canRefresh()
+function Session:useConnectionData()
   return self.credentials.connectionData ~= nil and not self.interactive
-end
-
----Companion to `storeResponse` for `RoutexRefreshClient` responses, which
----carry the decoded payload directly (no JWT envelope, no interrupt branches).
----@param response YAXI.RoutexRefreshClient.Response|{ result: any }
-function Session:storeRefreshResponse(response)
-  self:resetInterruptState()
-  self._resultData = response.result
-  log:debug("Received refresh response for %s", self.activeService or "unknown")
-
-  if response.connectionData then
-    self.credentials.connectionData = response.connectionData
-  end
-  -- Keep the last seen session token if the response omits one; a subsequent
-  -- interactive fallback may still want it.
-  self.savedSession = response.session or self.savedSession
 end
 
 ---Classify and store an `OBResponse` into the appropriate state field
